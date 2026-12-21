@@ -6,7 +6,15 @@ use std::process::{Command, Output};
 
 fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_hardware-guard"));
-    c.env("NO_COLOR", "1").env_remove("HARDWARE_GUARD_LANG");
+    // Español fijo: las pruebas buscan textos en español y los servidores de CI
+    // (sobre todo Windows) tienen el sistema en inglés. Una prueba puede volver
+    // a poner LANG para comprobar la detección de otro idioma.
+    c.env("NO_COLOR", "1")
+        .env_remove("HARDWARE_GUARD_LANG")
+        .env_remove("LC_ALL")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANGUAGE")
+        .env("LANG", "es_MX.UTF-8");
     c
 }
 

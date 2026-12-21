@@ -60,6 +60,8 @@ pub fn collect() -> anyhow::Result<Snapshot> {
 
 /// Reconoce un hipervisor por el fabricante o modelo que informa el "equipo".
 /// Devuelve su nombre, o None si parece hardware físico.
+// En macOS no se usa (system_profiler ya informa si es una máquina virtual).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn hypervisor_from_names(vendor: &str, product: &str) -> Option<&'static str> {
     let v = vendor.to_lowercase();
     let p = product.to_lowercase();

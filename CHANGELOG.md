@@ -1,5 +1,40 @@
 # Cambios
 
+## 0.3.0 — 2026-12-21
+
+### Interfaz e idiomas
+
+- Español, inglés y portugués en toda la interfaz, la ayuda de la línea de comandos,
+  los reportes y los avisos (detección automática, `--idioma`, opción 8 del menú).
+- El menú ya no se cierra tras cada acción; nuevas opciones: ver registros guardados,
+  información del programa (huella SHA-256), ayuda e idioma.
+- Nuevo comando `info` (alias `about`).
+- Vigilancia: aviso diario opcional de "todo bien" (`--latido`) e idioma de los avisos.
+
+### Veracidad del resultado
+
+- Las piezas que no se pudieron leer se marcan como **no comparadas** (antes, sin sudo,
+  la RAM aparecía como "ya no está" y como cambio crítico).
+- Actualizar la BIOS o el firmware es un aviso, no un cambio de pieza; un cambio de
+  controlador es informativo.
+- Se ignoran las variaciones de medición de la capacidad de diseño de la batería (≤ 3 %).
+- Un dato que el primer registro no tenía (versión anterior del programa) es informativo.
+- Se detectan las máquinas virtuales y se avisa si el programa que escaneó cambió.
+- Capacidades en Windows con las mismas unidades que en Linux (GB, Wh).
+
+### Seguridad
+
+- Reportes HTML verificables byte por byte (`verificar reporte.html`), que además
+  contienen el registro.
+- Números de serie con letras parecidas de otros alfabetos se muestran escapados.
+- Límites de tamaño, de piezas y de detalles; solo se leen archivos normales.
+- Windows: PowerShell solo con módulos de System32; datos de la vigilancia en
+  `Program Files`; detección de administrador con `fltmc`; comillas tipográficas
+  escapadas al relanzar como administrador.
+- systemd: más restricciones para el servicio de vigilancia.
+- Pruebas de seguridad (`tests/seguridad.rs`) y de punta a punta (`tests/cli.rs`);
+  auditoría en `docs/AUDITORIA.md`.
+
 ## 0.2.0 — 2026-12-19
 
 Reescritura completa en Rust.

@@ -525,6 +525,23 @@ fn detail_rule(kind: Kind, key: &str) -> (Severity, &'static str) {
     }
 }
 
+/// Diferencias que vienen de la medición y no de la pieza: la capacidad de
+/// diseño de una batería que Linux calcula con el voltaje del momento varía
+/// unas décimas entre lecturas. Se toleran diferencias de hasta un 3 %.
+fn measurement_noise(key: &str, before: &str, after: &str) -> bool {
+    if key != "capacidad_diseño" {
+        return false;
+    }
+    let num = |s: &str| -> Option<(f64, String)> {
+        let (n, unit) = s.trim().split_once(' ')?;
+        Some((n.parse().ok()?, unit.to_string()))
+    };
+    match (num(before), num(after)) {
+        (Some((b, ub)), Some((a, ua))) if ub == ua && b > 0.0 => ((a - b) / b).abs() <= 0.03,
+        _ => false,
+    }
+}
+
 fn compare_component(
     res: &mut ComponentResult,
     b: &Component,
@@ -652,10 +669,26 @@ fn compare_component(
         let (sev, note) = detail_rule(b.kind, k);
         let get = |c: &Component| c.details.get(k).cloned().unwrap_or_default();
         let (bv, av) = (get(b), get(a));
+        if bv == av || measurement_noise(k, &bv, &av) {
+            continue;
+        }
         let shown = plain(
             &crate::i18n::display_value(k, &bv),
             &crate::i18n::display_value(k, &av),
         );
+        // Un dato que el primer registro no tenía (lo agregó una versión más
+        // nueva del programa) no indica un cambio de pieza: solo se informa.
+        if bv.is_empty() && before_elevated && !av.is_empty() {
+            res.notes.push(tf!(
+                "{}: {} (el primer registro no tenía este dato; puede deberse a una versión distinta del programa)",
+                "{}: {} (the first record lacked this value; it may come from a different program version)",
+                "{}: {} (o primeiro registro não tinha este dado; pode ser de uma versão diferente do programa)",
+                label_for(k),
+                shown.1
+            ));
+            res.raise(Severity::Info);
+            continue;
+        }
         field(res, label_for(k), &bv, &av, shown, sev, note);
     }
 
@@ -1080,6 +1113,34 @@ mod tests {
             find(&compare(&b, &a), Kind::Placa).severity,
             Severity::Warning
         );
+    }
+
+    #[test]
+    fn battery_design_capacity_noise_is_ignored() {
+        let mut b = base();
+        get(&mut b, Kind::Bateria)
+            .details
+            .insert("capacidad_diseño".into(), "34.5 Wh".into());
+        let mut a = later(&b, 24);
+        get(&mut a, Kind::Bateria)
+            .details
+            .insert("capacidad_diseño".into(), "34.8 Wh".into());
+        assert!(compare(&b, &a).severity <= Severity::Info);
+        // Una batería de otra capacidad sí es un cambio.
+        get(&mut a, Kind::Bateria)
+            .details
+            .insert("capacidad_diseño".into(), "41.0 Wh".into());
+        assert_eq!(compare(&b, &a).severity, Severity::Warning);
+    }
+
+    #[test]
+    fn data_added_by_newer_version_is_info() {
+        let b = base();
+        let mut a = later(&b, 24);
+        get(&mut a, Kind::Placa)
+            .details
+            .insert("version".into(), "KBC 1.2".into());
+        assert_eq!(compare(&b, &a).severity, Severity::Info);
     }
 
     #[test]

@@ -12,6 +12,9 @@ además, te avisa al celular o al correo en cuanto una pieza cambia.
 Es un solo ejecutable, sin instalación y sin conexión a internet: llévalo en una
 memoria USB, ejecútalo antes de entregar el equipo y otra vez al recogerlo.
 
+Disponible en **español, inglés y portugués** (se elige solo según el idioma del
+sistema; también con la opción 8 del menú o `--idioma es|en|pt`).
+
 ## Cómo se usa
 
 1. **Antes de entregarla:** abre `hardware-guard` y elige **1) Escanear**.
@@ -20,6 +23,19 @@ memoria USB, ejecútalo antes de entregar el equipo y otra vez al recogerlo.
    - **Tómale una foto con el celular** (o anótalo). No hace falta ninguna app.
 2. **Al recogerla:** abre `hardware-guard`, elige **2) Comparar** y escribe el código de la foto.
 3. Se abre un reporte con el resultado: ✅ sin cambios · ⚠️ revisar · ❌ cambios importantes.
+   Si faltaron permisos para leer alguna pieza, el resultado dice **comparación
+   incompleta**: nunca "sin cambios".
+
+El menú también permite verificar registros y reportes, ver los registros guardados,
+consultar la huella del programa, leer la ayuda y cambiar el idioma.
+
+### Reportes que no se pueden editar sin que se note
+
+Cada reporte `.html` lleva dentro los datos exactos con los que se generó. Con
+`hardware-guard verificar reporte.html --codigo XXXX-…` el programa lo vuelve a
+generar y lo compara **byte por byte**: si alguien cambió una sola letra de lo que se
+ve (el veredicto, un número de serie…), lo detecta. El reporte del escaneo, además,
+sirve como registro: basta con guardar ese único archivo.
 
 > **Consejo:** ejecútalo desde una **memoria USB**: los registros se guardan junto al
 > ejecutable, o sea, fuera de la computadora que vas a entregar.
@@ -114,7 +130,13 @@ Reglas de comparación:
 - Una pieza que "falta" y otra "nueva" del mismo tipo se reportan como **posible reemplazo**.
 - Las memorias USB, tarjetas SD y discos externos no se registran: no son parte del equipo.
 - Si un escaneo se hizo sin permisos de administrador, los datos que faltan se
-  reportan como aviso, no como cambio.
+  reportan como aviso, no como cambio; y las piezas que no se pudieron leer se
+  marcan como **no comparadas**, no como "ya no está".
+- Actualizar la BIOS o el firmware de un disco es un aviso (no un cambio de pieza);
+  un cambio de controlador (software) es solo informativo.
+- Un escaneo hecho dentro de una **máquina virtual** se marca: sus datos no son de hardware real.
+- Si el programa que escaneó al recoger no es el mismo archivo que escaneó al entregar,
+  se avisa (podría ser una copia manipulada).
 - Los números de serie de relleno ("To Be Filled By O.E.M.", "00000000"…) se ignoran.
 
 ## Línea de comandos
@@ -126,6 +148,9 @@ sudo hardware-guard comparar escaneo-....json --codigo XXXX-XXXX-XXXX-XXXX
 hardware-guard comparar antes.json despues.json  # compara dos registros
 hardware-guard comparar antes.json despues.json -c XXXX-... --codigo-despues YYYY-...
 hardware-guard verificar escaneo-....json --codigo XXXX-XXXX-XXXX-XXXX
+hardware-guard verificar comparacion-....html --codigo XXXX-XXXX-XXXX-XXXX
+hardware-guard info                              # versión y huella SHA-256 del programa
+hardware-guard --idioma en scan                  # en inglés (también: pt)
 sudo hardware-guard vigilar instalar --ntfy       # ver "Modo vigilancia"
 hardware-guard --help
 ```
@@ -141,7 +166,7 @@ Requisitos: [Rust](https://rustup.rs) estable (1.80 o superior) y, en Linux, un
 compilador de C para enlazar (`sudo apt install build-essential`).
 
 ```bash
-cargo test                 # pruebas
+cargo test                 # pruebas (unitarias, de seguridad y de punta a punta)
 cargo run -- escanear      # ejecutar sin compilar en modo release
 ./build.sh                 # fmt + clippy + pruebas + binario en dist/
 ```
@@ -170,7 +195,11 @@ src/snapshot.rs          archivo de registro, huella, código e integridad
 src/util.rs              escritura segura de archivos, limpieza de texto, programas del sistema
 src/watch/               modo vigilancia: configuración, avisos (ntfy/Telegram) y arranque automático
 src/compare.rs           reglas de comparación
-src/report/              reporte en terminal y HTML
+src/report/              reporte en terminal y HTML verificable (evidence.rs: datos incluidos)
+src/i18n.rs              idiomas (español, inglés, portugués)
+tests/seguridad.rs       ataques simulados contra registros y reportes
+tests/cli.rs             pruebas de punta a punta con el programa real
+docs/AUDITORIA.md        auditoría de seguridad y hallazgos
 ```
 
 ## Hoja de ruta
@@ -178,6 +207,7 @@ src/report/              reporte en terminal y HTML
 - [x] CLI + menú, Windows y Linux, reporte HTML, código de verificación.
 - [x] Reescritura en Rust, emparejado por número de serie, soporte experimental para macOS.
 - [x] Modo vigilancia con avisos al celular y al correo; endurecimiento de seguridad.
+- [x] Español, inglés y portugués; reportes HTML verificables; auditoría de seguridad.
 - [ ] Probar y ajustar en más marcas de equipos (HP, Lenovo, Dell, Asus, Acer).
 - [ ] Interfaz gráfica sencilla.
 - [ ] Plataforma para talleres: escaneo al recibir y al entregar, con historial compartido con el cliente.
@@ -202,7 +232,14 @@ Qué protege Hardware Guard y cómo:
 | Plantar un registro base o una configuración falsos en la vigilancia | Carpeta solo para administradores; en Unix se rechaza si no es de root con permisos `0700`/`0600` |
 | Robar la contraseña del correo guardada en el equipo | No se guarda ninguna: los avisos van por ntfy o Telegram, y el correo lo reenvía ntfy |
 | Desviar los avisos a otro servidor | Solo HTTPS, con certificados incluidos en el programa y sin seguir redirecciones |
-| Binario modificado al descargarlo | Releases con sumas SHA-256 y atestación de origen de GitHub (`gh attestation verify`) |
+| Editar un reporte HTML (cambiar el veredicto o un dato) | El reporte lleva sus datos dentro: `verificar` lo regenera y lo compara byte por byte |
+| Ejecutar el escaneo "después" sin permisos para ocultar piezas | Las piezas no leídas se marcan como **no comparadas** y el resultado es "comparación incompleta" |
+| Escanear dentro de una máquina virtual que imita el hardware | Se detecta el hipervisor y se marca como crítico |
+| Número de serie con letras de otro alfabeto que se ven iguales | Se muestran como `\u{...}` y cuentan como cambio |
+| Módulo de PowerShell plantado en la carpeta del usuario (Windows) | Solo se cargan módulos de System32 |
+| Carpeta de la vigilancia creada antes por otro usuario (Windows) | Los datos van en `Program Files`, donde solo el administrador puede crear carpetas |
+| Archivos gigantes o anidados para colgar el programa | Límites de tamaño, de piezas y de profundidad |
+| Binario modificado al descargarlo | Releases con sumas SHA-256 y atestación de origen de GitHub (`gh attestation verify`); `hardware-guard info` muestra la huella |
 
 Lo que **no** puede evitar (y nadie podría desde software):
 
@@ -215,7 +252,14 @@ Lo que **no** puede evitar (y nadie podría desde software):
   no se pueden distinguir de un repuesto igual.
 - El ejecutable que llevas en la USB debe seguir siendo tuyo: no dejes la USB con el equipo.
 
-¿Encontraste una vulnerabilidad? Lee [SECURITY.md](SECURITY.md).
+- Si el técnico controla el sistema operativo, podría falsear lo que ve el programa.
+  Para máxima seguridad, compara arrancando desde una **USB de Linux "live"** con una
+  copia de Hardware Guard descargada de GitHub.
+- Un reporte de comparación prueba que *esos* registros dan *ese* resultado; el
+  "después" solo vale si hiciste tú la comparación al recoger el equipo.
+
+El detalle de la auditoría, con cada hallazgo y su estado, está en
+[docs/AUDITORIA.md](docs/AUDITORIA.md). ¿Encontraste una vulnerabilidad? Lee [SECURITY.md](SECURITY.md).
 
 ## Limitaciones conocidas
 
