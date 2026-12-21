@@ -1,0 +1,30 @@
+[package]
+name = "hardware-guard"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Registra el hardware de tu computadora antes de llevarla al servicio técnico y detecta si alguna pieza fue cambiada."
+license = "MIT"
+readme = "README.md"
+keywords = ["hardware", "inventory", "smart", "security", "cli"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+# Un desbordamiento numérico detiene el programa en lugar de dar un resultado falso.
+overflow-checks = true

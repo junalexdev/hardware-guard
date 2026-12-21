@@ -1,0 +1,71 @@
+name: Publicar versión
+
+# Se ejecuta al subir una etiqueta como v0.2.0:
+#   git tag v0.2.0 && git push origin v0.2.0
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: hardware-guard-linux-amd64,       os: ubuntu-latest,    target: x86_64-unknown-linux-musl }
+          - { name: hardware-guard-linux-arm64,       os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: hardware-guard-windows-amd64.exe, os: windows-latest,   target: x86_64-pc-windows-msvc }
+          - { name: hardware-guard-windows-arm64.exe, os: windows-latest,   target: aarch64-pc-windows-msvc }
+          - { name: hardware-guard-macos-arm64,       os: macos-latest,     target: aarch64-apple-darwin }
+          - { name: hardware-guard-macos-amd64,       os: macos-latest,     target: x86_64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Instalar musl
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo test --locked && cargo build --release --locked --target ${{ matrix.target }}
+      - name: Preparar binario
+        shell: bash
+        run: |
+          mkdir -p out
+          src=target/${{ matrix.target }}/release/hardware-guard
+          [ -f "$src.exe" ] && src="$src.exe"
+          cp "$src" "out/${{ matrix.name }}"
+      # Atestación de origen: permite comprobar que el binario se compiló aquí,
+      # a partir de este repositorio (gh attestation verify <archivo> -R <usuario>/<repo>).
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out/${{ matrix.name }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Sumas de verificación
+        run: cd out && sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          generate_release_notes: true

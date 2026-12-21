@@ -1,0 +1,7 @@
+/target/
+/dist/
+escaneo-*.json
+escaneo-*.html
+despues-*.json
+despues-*.html
+comparacion-*.html
