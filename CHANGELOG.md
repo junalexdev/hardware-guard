@@ -1,5 +1,16 @@
 # Cambios
 
+## 0.3.4 — sin publicar
+
+- Batería: que la misma batería informe otra capacidad de diseño (hasta un 10 %) ya no sale
+  como cambio si el resto de sus datos coincide y los ciclos no bajaron. Caso real: 34.5 y
+  35.6 Wh con ocho días de diferencia.
+- El escaneo lista las **piezas para fotografiar**: las que no informan número de serie o lo
+  comparten con otra.
+- BIOS: si la nueva es más antigua que la anterior, el aviso lo dice.
+- README: qué hacer con el token de Telegram antes de entregar el equipo, y descripción
+  correcta de `--latido`.
+
 ## 0.3.3 — 2026-12-27
 
 - Vigilancia: los errores al enviar un aviso se explican en el idioma del usuario y dicen

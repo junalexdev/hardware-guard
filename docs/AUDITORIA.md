@@ -94,7 +94,7 @@ o mitigados; ninguno conocido queda abierto.
 ## Cómo repetir las pruebas
 
 ```bash
-cargo test                    # 129 pruebas: unitarias, de seguridad y de punta a punta
+cargo test                    # 133 pruebas: unitarias, de seguridad y de punta a punta
 cargo test --test seguridad   # solo los ataques simulados
 cargo clippy --all-targets -- -D warnings
 cargo install cargo-audit && cargo audit

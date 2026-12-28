@@ -733,21 +733,40 @@ fn detail_rule(kind: Kind, key: &str) -> (Severity, &'static str) {
     }
 }
 
-/// Diferencias que vienen de la medición y no de la pieza: la capacidad de
-/// diseño de una batería que Linux calcula con el voltaje del momento varía
-/// unas décimas entre lecturas. Se toleran diferencias de hasta un 3 %.
-fn measurement_noise(key: &str, before: &str, after: &str) -> bool {
-    if key != "capacidad_diseño" {
-        return false;
-    }
+/// Diferencia relativa entre dos capacidades de diseño de batería en la misma
+/// unidad (0.032 = 3,2 %).
+fn capacity_drift(before: &str, after: &str) -> Option<f64> {
     let num = |s: &str| -> Option<(f64, String)> {
         let (n, unit) = s.trim().split_once(' ')?;
         Some((n.parse().ok()?, unit.to_string()))
     };
-    match (num(before), num(after)) {
-        (Some((b, ub)), Some((a, ua))) if ub == ua && b > 0.0 => ((a - b) / b).abs() <= 0.03,
-        _ => false,
-    }
+    let ((b, ub), (a, ua)) = (num(before)?, num(after)?);
+    (ub == ua && b > 0.0).then(|| ((a - b) / b).abs())
+}
+
+/// Algunas baterías recalculan la capacidad "de diseño" que informan. Hasta un
+/// 3 % no se menciona; hasta un 10 %, solo se informa, y únicamente si el
+/// resto de los datos coincide y los ciclos de carga no bajaron.
+const CAPACITY_NOISE: f64 = 0.03;
+const CAPACITY_RECALCULATED: f64 = 0.10;
+
+fn same_battery_evidence(b: &Component, a: &Component) -> bool {
+    let cycles = |c: &Component| c.counters.get(COUNTER_BATTERY_CYCLES).copied();
+    b.serial == a.serial
+        && b.vendor == a.vendor
+        && b.model == a.model
+        && matches!((cycles(b), cycles(a)), (Some(b), Some(a)) if a >= b)
+}
+
+/// La BIOS nueva es más antigua que la anterior. Acepta los dos formatos en
+/// que se guarda la fecha: "08/17/2021" (Linux) y "2021-08-17" (Windows).
+fn older_bios(before: &str, after: &str) -> bool {
+    let date = |s: &str| {
+        ["%m/%d/%Y", "%Y-%m-%d"]
+            .iter()
+            .find_map(|f| chrono::NaiveDate::parse_from_str(s.trim(), f).ok())
+    };
+    matches!((date(before), date(after)), (Some(b), Some(a)) if a < b)
 }
 
 fn compare_component(res: &mut ComponentResult, b: &Component, a: &Component, ctx: &Context) {
@@ -929,8 +948,23 @@ fn compare_component(res: &mut ComponentResult, b: &Component, a: &Component, ct
         };
         let get = |c: &Component| c.details.get(k).cloned().unwrap_or_default();
         let (bv, av) = (get(b), get(a));
-        if bv == av || measurement_noise(k, &bv, &av) {
+        if bv == av {
             continue;
+        }
+        if k == "capacidad_diseño" {
+            let drift = capacity_drift(&bv, &av).unwrap_or(f64::INFINITY);
+            if drift <= CAPACITY_NOISE {
+                continue;
+            }
+            if drift <= CAPACITY_RECALCULATED && !cross && same_battery_evidence(b, a) {
+                res.notes.push(tf!(
+                    "La capacidad de diseño que informa la batería pasó de {bv} a {av}. Algunas la recalculan; el resto de sus datos coincide y los ciclos no bajaron.",
+                    "The design capacity reported by the battery went from {bv} to {av}. Some batteries recalculate it; its other data matches and the cycle count did not go down.",
+                    "A capacidade de projeto informada pela bateria passou de {bv} para {av}. Algumas a recalculam; os demais dados coincidem e os ciclos não diminuíram."
+                ));
+                res.raise(Severity::Info);
+                continue;
+            }
         }
         if cross && identity::same_detail_across_os(k, &bv, &av) {
             continue;
@@ -952,6 +986,15 @@ fn compare_component(res: &mut ComponentResult, b: &Component, a: &Component, ct
             res.raise(Severity::Info);
             continue;
         }
+        let note = if b.kind == Kind::Bios && k == "fecha" && older_bios(&bv, &av) {
+            t!(
+                "La BIOS es ahora MÁS ANTIGUA que antes: una actualización normal no hace eso. Pregunta por qué la cambiaron.",
+                "The BIOS is now OLDER than before: a normal update does not do that. Ask why it was changed.",
+                "A BIOS agora é MAIS ANTIGA que antes: uma atualização normal não faz isso. Pergunte por que foi trocada."
+            )
+        } else {
+            note
+        };
         let n = res.changes.len();
         field(res, label_for(k), &bv, &av, shown, sev, note);
         if k == "capacidad_diseño" {
@@ -1438,6 +1481,55 @@ mod tests {
             .details
             .insert("capacidad_diseño".into(), "41.0 Wh".into());
         assert_eq!(compare(&b, &a).severity, Severity::Warning);
+    }
+
+    #[test]
+    fn battery_that_recalculates_its_capacity_is_not_a_change() {
+        // Caso real: la misma batería informó 34.5 Wh y ocho días después 35.6.
+        let set = |s: &mut Snapshot, cap: &str, cycles: i64| {
+            let bat = get(s, Kind::Bateria);
+            bat.serial.clear();
+            bat.details.insert("capacidad_diseño".into(), cap.into());
+            bat.counters.insert(COUNTER_BATTERY_CYCLES.into(), cycles);
+        };
+        let mut b = base();
+        set(&mut b, "34.5 Wh", 310);
+        let mut a = later(&b, 24 * 8);
+        set(&mut a, "35.6 Wh", 320);
+        let r = compare(&b, &a);
+        let bat = find(&r, Kind::Bateria);
+        assert_eq!(bat.severity, Severity::Info);
+        assert!(bat.notes.iter().any(|n| n.contains("de 34.5 Wh a 35.6 Wh")));
+        // Con menos ciclos es otra batería; sin ciclos no hay prueba de que
+        // sea la misma; y más de un 10 % ya no se explica por un recálculo.
+        set(&mut a, "35.6 Wh", 12);
+        assert_eq!(compare(&b, &a).severity, Severity::Critical);
+        set(&mut a, "35.6 Wh", 320);
+        get(&mut a, Kind::Bateria).counters.clear();
+        assert_eq!(compare(&b, &a).severity, Severity::Warning);
+        set(&mut a, "39.0 Wh", 320);
+        assert_eq!(compare(&b, &a).severity, Severity::Warning);
+    }
+
+    #[test]
+    fn bios_downgrade_is_pointed_out() {
+        let note = |before: &str, after: &str| {
+            let mut b = base();
+            let date = |s: &mut Snapshot, d: &str| {
+                get(s, Kind::Bios).details.insert("fecha".into(), d.into())
+            };
+            date(&mut b, before);
+            let mut a = later(&b, 24);
+            date(&mut a, after);
+            let r = compare(&b, &a);
+            let res = find(&r, Kind::Bios);
+            assert_eq!(res.severity, Severity::Warning);
+            res.changes[0].note.clone()
+        };
+        assert!(note("08/17/2021", "03/02/2020").contains("MÁS ANTIGUA"));
+        assert!(note("2021-08-17", "2020-12-30").contains("MÁS ANTIGUA"));
+        assert!(!note("12/30/2020", "01/05/2021").contains("MÁS ANTIGUA"));
+        assert!(!note("sin fecha", "01/05/2021").contains("MÁS ANTIGUA"));
     }
 
     #[test]

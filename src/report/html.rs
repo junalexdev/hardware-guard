@@ -152,6 +152,28 @@ fn warnings_card(b: &mut String, s: &Snapshot) {
     b.push_str("</ul></div>\n");
 }
 
+/// Piezas que conviene fotografiar porque no se pueden identificar.
+fn photo_card(b: &mut String, s: &Snapshot) {
+    let parts = s.parts_to_photograph();
+    if parts.is_empty() {
+        return;
+    }
+    let _ = write!(
+        b,
+        r#"<div class="card"><strong>{}</strong><p>{}</p><ul>"#,
+        t!(
+            "Piezas para fotografiar",
+            "Parts to photograph",
+            "Peças para fotografar"
+        ),
+        super::photo_advice()
+    );
+    for c in parts {
+        let _ = write!(b, "<li>{} — {}</li>", esc(&c.title()), esc(&c.name()));
+    }
+    b.push_str("</ul></div>\n");
+}
+
 /// Genera el reporte de un escaneo a partir de los bytes de sus datos.
 pub fn render_scan(payload: &[u8]) -> Result<String> {
     let Payload::Scan(d) = Payload::from_bytes(payload)? else {
@@ -219,6 +241,7 @@ fn scan_body(d: &ScanData, l: &Loaded, off: FixedOffset, payload: &[u8]) -> Stri
         ),
     );
     warnings_card(&mut b, s);
+    photo_card(&mut b, s);
     let _ = writeln!(
         b,
         "<h2>{} ({})</h2>",
@@ -547,6 +570,20 @@ mod tests {
         // Solo hay un <script> ejecutable: el del botón de imprimir, autorizado por hash.
         assert_eq!(html.matches("<script>").count(), 1);
         assert!(html.contains("script-src 'sha256-"));
+    }
+
+    #[test]
+    fn scan_report_lists_parts_to_photograph() {
+        let mut s = sample();
+        let title = "Piezas para fotografiar";
+        let render = |s: &Snapshot| render_scan(&scan_payload(s, Lang::Es)).unwrap();
+        assert!(!render(&s).contains(title), "sin permisos no se sabe");
+        s.elevated = true;
+        let html = render(&s);
+        assert!(html.contains(title));
+        assert!(html.contains("<li>Almacenamiento (sda) — &lt;img"));
+        s.components[0].serial = "S1".into();
+        assert!(!render(&s).contains(title));
     }
 
     #[test]

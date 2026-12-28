@@ -75,8 +75,13 @@ Detalles:
 - Los avisos dicen **qué** cambió ("Memoria RAM (DIMM A): cambió: Número de serie"),
   pero nunca incluyen números de serie.
 - El mismo problema no se repite en cada revisión; sí se avisa cuando aparece uno nuevo
-  o cuando todo vuelve a la normalidad. Con `--siempre` avisa en cada revisión, y con
-  `--latido` recuerda una vez al día un problema sin resolver.
+  o cuando todo vuelve a la normalidad. Con `--siempre` avisa en cada revisión.
+- Con `--latido` llega un aviso al día aunque todo esté bien (y recuerda los problemas sin
+  resolver). **Si deja de llegar, desconfía**: el equipo está apagado, sin internet, o
+  alguien quitó la vigilancia o cambió el disco. Nadie te avisará de esa falta: hay que notarla.
+- El token de Telegram o de ntfy se guarda en el equipo, en un archivo que solo lee el
+  administrador, y el técnico puede serlo. Usa un bot creado solo para esto y, al recoger el
+  equipo, cambia el token con `/revoke` en @BotFather.
 - Conectar, desconectar o cambiar un monitor externo o un adaptador USB no genera avisos.
 - Si no hay internet, el aviso se reintenta durante 10 minutos y queda pendiente para la
   siguiente revisión, aunque apaguen el equipo mientras tanto.
@@ -146,6 +151,7 @@ Reglas de comparación:
 - Un escaneo hecho dentro de una **máquina virtual** se marca: sus datos no son de hardware real.
 - Si el programa que escaneó al recoger no es el mismo archivo que escaneó al entregar,
   se avisa (podría ser una copia manipulada).
+- Las piezas sin número de serie propio se listan al escanear, para que les hagas fotos.
 - Los números de serie de relleno ("To Be Filled By O.E.M.", "00000000"…) se ignoran.
 
 ## Línea de comandos
