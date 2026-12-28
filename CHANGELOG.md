@@ -1,5 +1,11 @@
 # Cambios
 
+## Sin publicar
+
+- Vigilancia: los errores al enviar un aviso se explican en el idioma del usuario y dicen
+  qué revisar (sin internet, token no válido, chat equivocado, fecha del equipo…). Antes
+  salían en inglés: "io: Connection refused (os error 111)".
+
 ## 0.3.2 — 2026-12-27
 
 Correcciones de una revisión completa del código.
