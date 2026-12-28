@@ -349,6 +349,27 @@ impl Snapshot {
         self.warn(msg);
     }
 
+    /// Piezas del equipo que un cambio por otra igual podría pasar inadvertido:
+    /// no informan número de serie, o lo comparten con otra. Conviene hacerles
+    /// fotos. No incluye las que nunca lo tienen o no tienen etiqueta a la
+    /// vista (BIOS, procesador, gráfica) ni las externas. Sin permisos de
+    /// administrador no se sabe cuáles son: la lista queda vacía.
+    pub fn parts_to_photograph(&self) -> Vec<&Component> {
+        if !self.elevated {
+            return Vec::new();
+        }
+        let repeated = |c: &Component| {
+            let same = |x: &&Component| x.kind == c.kind && x.serial == c.serial;
+            self.components.iter().filter(same).count() > 1
+        };
+        self.components
+            .iter()
+            .filter(|c| !matches!(c.kind, Kind::Bios | Kind::Cpu | Kind::Gpu | Kind::Otro))
+            .filter(|c| !c.is_external())
+            .filter(|c| c.serial.is_empty() || repeated(c))
+            .collect()
+    }
+
     /// Comprueba los límites de tamaño (para registros leídos de un archivo).
     pub fn check_limits(&self) -> Result<(), String> {
         if self.components.len() > MAX_COMPONENTS {
@@ -488,6 +509,33 @@ mod tests {
             assert_eq!(clean_serial(s), "", "{s:?} debería descartarse");
         }
         assert_eq!(clean_serial(" NY12N079611002R05 "), "NY12N079611002R05");
+    }
+
+    #[test]
+    fn parts_without_unique_serial_are_listed() {
+        let mut s = Snapshot::new("pc".into());
+        s.elevated = true;
+        s.add(Component::new(Kind::Cpu, "CPU0").model("Ryzen"));
+        s.add(Component::new(Kind::Ram, "A").serial("R1"));
+        s.add(Component::new(Kind::Ram, "B").serial("R2"));
+        s.add(Component::new(Kind::Disco, "sda").serial("00000000"));
+        s.add(Component::new(Kind::Bateria, "BAT0"));
+        s.add(Component::new(Kind::Monitor, "HDMI-1"));
+        s.add(Component::new(Kind::Monitor, "eDP-1"));
+        let slots = |s: &Snapshot| -> Vec<String> {
+            let v = s.parts_to_photograph();
+            v.iter().map(|c| c.slot.clone()).collect()
+        };
+        assert_eq!(slots(&s), ["sda", "BAT0", "eDP-1"]);
+        // Dos módulos con el mismo número no se distinguen entre sí.
+        s.components.iter_mut().for_each(|c| {
+            if c.slot == "B" {
+                c.serial = "R1".into();
+            }
+        });
+        assert_eq!(slots(&s), ["A", "B", "sda", "BAT0", "eDP-1"]);
+        s.elevated = false;
+        assert!(slots(&s).is_empty());
     }
 
     #[test]

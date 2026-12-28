@@ -1,6 +1,6 @@
-# Auditoría de seguridad — Hardware Guard 0.3.3
+# Auditoría de seguridad — Hardware Guard 0.3.5
 
-Fecha: 2026-12-21, ampliada el 2026-12-27. Revisión del código completo (versiones 0.2 y 0.3), pruebas de
+Fecha: 2026-12-21, ampliada el 2026-12-28. Revisión del código completo (versiones 0.2 y 0.3), pruebas de
 ataques simulados y prueba real en un HP 15 con Ubuntu.
 
 ## Modelo de amenaza
@@ -24,7 +24,7 @@ considera manipulable.
 - Lectura de todo el código buscando entradas no confiables: hardware (nombres de
   dispositivos, números de serie), archivos (registros y reportes), variables de
   entorno, programas externos y red.
-- Pruebas automáticas de cada ataque (`tests/seguridad.rs`, 13 pruebas), entre ellas
+- Pruebas automáticas de cada ataque (`tests/seguridad.rs`, 14 pruebas), entre ellas
   5000 mutaciones aleatorias de un registro.
 - Pruebas de punta a punta con el binario real (`tests/cli.rs`): escanear, verificar,
   comparar y alterar archivos.
@@ -76,8 +76,15 @@ permite en condiciones particulares; **Baja** = robustez o defensa en profundida
 | 35 | Baja | Las notas de reemplazo mostraban el número de serie sin revelar letras parecidas (ver el 11) y repetían el fabricante. | Corregido (0.3.2) |
 | 36 | Veracidad | Linux: una tarjeta SD en un lector integrado podía registrarse como disco interno. | Corregido (0.3.2): se reconoce por su tipo en `/sys`; falta probarlo con un lector real |
 | 37 | Baja | Vigilancia: los errores de red al enviar un aviso salían en inglés y sin decir qué revisar. | Corregido (0.3.3) |
+| 38 | Media | `verificar` aceptaba lo que el propio reporte decía del "después" (su código, o que fue un escaneo en vivo) y terminaba en 0: una comparación fabricada parecía auténtica. | Corregido (0.3.5): solo cuentan los códigos que escribe el usuario; salida 3 si falta o no coincide |
+| 39 | Baja | Vigilancia: una revisión automática simultánea con `aceptar` o una reinstalación podía pisar el estado (y perder un aviso) o avisar de una manipulación que no hubo. | Corregido (0.3.5): candado del sistema operativo, que no sigue enlaces ni se retiene durante los envíos. Si dos envíos coinciden, un aviso puede llegar repetido |
+| 40 | Baja | Vigilancia: un estado dañado o con permisos inseguros se descartaba en silencio, con sus avisos pendientes. | Corregido (0.3.5): se dice en el registro del sistema |
+| 41 | Baja | Vigilancia: tras un corte de luz podía volver el archivo anterior, porque no se guardaba la carpeta. | Corregido (0.3.5): `fsync` de la carpeta en Linux y macOS |
+| 42 | Baja | Los tokens solo se podían pasar escritos en el comando (historial, lista de procesos y registro de `sudo`), y el menú los mostraba en pantalla. | Corregido (0.3.5): se piden sin mostrarlos o por la entrada estándar; en el comando se avisa |
+| 43 | Veracidad | Linux: con permisos, no poder leer SMART no se decía. | Corregido (0.3.5): aviso con el comando para ver la causa |
+| 44 | Veracidad | Linux: si no se podía leer la MAC de fábrica, se registraba la aleatoria y el siguiente escaneo daba un cambio crítico falso. | Corregido (0.3.5): no se registra y se avisa |
 
-**Total: 37 hallazgos** (5 altos, 9 medios, 13 bajos, 10 de veracidad). Todos corregidos
+**Total: 44 hallazgos** (5 altos, 10 medios, 17 bajos, 12 de veracidad). Todos corregidos
 o mitigados; ninguno conocido queda abierto.
 
 ## Riesgos aceptados (límites que ningún programa puede eliminar)
@@ -88,13 +95,14 @@ o mitigados; ninguno conocido queda abierto.
 | Un sistema operativo manipulado (controlador o núcleo modificado) puede mentirle al programa | El programa confía en lo que le dice el sistema | Comparar arrancando desde una USB de Linux "live" |
 | Un firmware modificado puede informar números de serie falsos | Igual que el anterior; los contadores SMART lo dificultan | Revisar también las horas de uso del disco |
 | Quien es administrador puede desactivar la vigilancia | Es su equipo mientras lo tiene | Escaneo manual con la foto del código; aviso diario |
-| Un reporte de comparación con un "después" fabricado es coherente consigo mismo | El "después" solo es auténtico si lo hizo el usuario | Hacer siempre la comparación uno mismo al recoger el equipo |
+| Un reporte de comparación con un "después" fabricado es coherente consigo mismo | El "después" solo es auténtico si lo hizo el usuario: por eso `verificar` termina en 3 sin `--codigo-despues` | Hacer siempre la comparación uno mismo y anotar el código que muestra; nunca copiarlo del reporte que se quiere verificar |
+| Una memoria USB defectuosa puede perder el respaldo sin dar error al copiar | El sistema confirma la escritura, pero no se puede releer la unidad sin desconectarla | Reconectar la USB y usar `verificar` con el código |
 | Piezas sin identificación electrónica (teclado interno, carcasa) | No informan número de serie | Inspección visual |
 
 ## Cómo repetir las pruebas
 
 ```bash
-cargo test                    # 129 pruebas: unitarias, de seguridad y de punta a punta
+cargo test                    # 148 pruebas: unitarias, de seguridad y de punta a punta
 cargo test --test seguridad   # solo los ataques simulados
 cargo clippy --all-targets -- -D warnings
 cargo install cargo-audit && cargo audit

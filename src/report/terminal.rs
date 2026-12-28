@@ -144,6 +144,18 @@ pub fn print_scan(s: &Snapshot) {
     for w in &s.warnings {
         println!("  {} {w}", yellow("!"));
     }
+    let parts = s.parts_to_photograph();
+    if !parts.is_empty() {
+        let title = t!(
+            "PIEZAS PARA FOTOGRAFIAR",
+            "PARTS TO PHOTOGRAPH",
+            "PEÇAS PARA FOTOGRAFAR"
+        );
+        println!("\n{}\n  {}", bold(title), super::photo_advice());
+        for c in parts {
+            println!("  - {} — {}", c.title(), c.name());
+        }
+    }
 }
 
 /// Muestra el código de verificación destacado.

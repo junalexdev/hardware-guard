@@ -1,5 +1,5 @@
 //! Lectura del hardware del equipo. Cada sistema operativo tiene su propio módulo
-//! con tres funciones: `hostname`, `is_elevated` y `collect`.
+//! con cuatro funciones: `hostname`, `is_elevated`, `collect` y `removable_drives`.
 //!
 //! Reglas comunes a todos los colectores:
 //! - Los programas del sistema se ejecutan por su ruta absoluta (nunca por el
@@ -34,6 +34,9 @@ mod platform {
     pub fn is_elevated() -> bool {
         false
     }
+    pub fn removable_drives() -> Vec<crate::backup::Drive> {
+        Vec::new()
+    }
     pub fn collect(_: &mut crate::model::Snapshot) -> anyhow::Result<()> {
         anyhow::bail!(crate::t!(
             "este sistema operativo todavía no está soportado (por ahora: Windows, Linux y macOS)",
@@ -47,7 +50,7 @@ use crate::model::Snapshot;
 use serde_json::Value;
 use std::process::Command;
 
-pub use platform::is_elevated;
+pub use platform::{is_elevated, removable_drives};
 
 /// Escanea el equipo actual.
 pub fn collect() -> anyhow::Result<Snapshot> {

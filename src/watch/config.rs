@@ -11,6 +11,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const CONFIG_VERSION: u32 = 1;
 pub const DEFAULT_NTFY: &str = "https://ntfy.sh";
@@ -144,6 +145,9 @@ impl Paths {
     }
     pub fn state(&self) -> PathBuf {
         self.dir.join("estado.json")
+    }
+    fn lock_file(&self) -> PathBuf {
+        self.dir.join("bloqueo")
     }
 }
 
@@ -435,14 +439,33 @@ pub fn save_config(p: &Paths, cfg: &Config) -> Result<()> {
         })
 }
 
+/// Estado guardado. Si no se puede leer, la vigilancia sigue con uno vacío
+/// (dejar de vigilar sería peor), pero lo dice en el registro del sistema: con
+/// él se pierden los avisos pendientes, y puede ser una señal de manipulación.
 pub fn load_state(p: &Paths) -> State {
-    if check_secure(&p.state()).is_err() {
-        return State::default();
+    read_state(p).unwrap_or_else(|e| {
+        let e = crate::util::describe_error(&e);
+        eprintln!(
+            "{}",
+            tf!(
+                "No se pudo leer el estado de la vigilancia y se empieza de cero; los avisos que estuvieran pendientes se pierden: {e}",
+                "The watch mode state could not be read, so it starts from scratch; any pending alerts are lost: {e}",
+                "Não foi possível ler o estado da vigilância e ele começa do zero; os avisos pendentes se perdem: {e}"
+            )
+        );
+        State::default()
+    })
+}
+
+/// El estado, o uno vacío si todavía no existe.
+fn read_state(p: &Paths) -> Result<State> {
+    let path = p.state();
+    if matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(State::default());
     }
-    crate::util::read_limited(&p.state())
-        .ok()
-        .and_then(|d| serde_json::from_str(&d).ok())
-        .unwrap_or_default()
+    check_secure(&path)?;
+    Ok(serde_json::from_str(&crate::util::read_limited(&path)?)?)
 }
 
 pub fn save_state(p: &Paths, s: &State) -> Result<()> {
@@ -456,9 +479,159 @@ pub fn save_state(p: &Paths, s: &State) -> Result<()> {
         })
 }
 
+/// Cuánto se espera a que otra operación de la vigilancia termine (un escaneo
+/// tarda segundos; los avisos se envían sin el candado).
+const LOCK_WAIT: Duration = Duration::from_secs(120);
+
+/// Candado de la carpeta de la vigilancia: se libera al soltarlo, y también si
+/// el programa se cierra de golpe (lo gestiona el sistema operativo).
+#[must_use = "el candado se libera al soltarlo"]
+pub struct Lock(#[allow(dead_code)] std::fs::File);
+
+/// Reserva la carpeta de la vigilancia. Una revisión automática puede coincidir
+/// con `aceptar` o con una reinstalación: sin candado, una pisaría el estado de
+/// la otra, o la revisión leería el registro base nuevo con el código anterior
+/// y avisaría de una manipulación que no hubo.
+///
+/// No se debe pedir dos veces a la vez, ni tenerlo mientras se envían avisos:
+/// los reintentos pueden durar varios minutos.
+pub fn lock(p: &Paths) -> Result<Lock> {
+    lock_within(p, LOCK_WAIT)
+}
+
+fn lock_within(p: &Paths, max_wait: Duration) -> Result<Lock> {
+    let failed = || {
+        t!(
+            "no se pudo reservar la carpeta de la vigilancia",
+            "the watch mode folder could not be reserved",
+            "não foi possível reservar a pasta da vigilância"
+        )
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    // En una carpeta mal protegida, otro usuario podría haber puesto un enlace
+    // con el nombre del candado. Con la carpeta ya comprobada, nadie más que el
+    // administrador puede cambiarlo entre esta revisión y la apertura.
+    let path = p.lock_file();
+    check_secure(&p.dir)?;
+    if std::fs::symlink_metadata(&path).is_ok() {
+        check_secure(&path)?;
+    }
+    let f = opts.open(&path).with_context(failed)?;
+    let start = Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(Lock(f)),
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < max_wait => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => bail!(t!(
+                "hay otra revisión u operación de la vigilancia en curso: espera a que termine y vuelve a intentarlo",
+                "another watch mode check or operation is in progress: wait for it to finish and try again",
+                "há outra revisão ou operação da vigilância em andamento: espere que termine e tente de novo"
+            )),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(failed),
+        }
+    }
+}
+
+/// Candado al reinstalar, antes de leer la configuración anterior. `None` si no
+/// hay vigilancia o su carpeta perdió la protección: en ese caso reinstalar es
+/// justo lo que la repara, y no debe fallar por ello.
+pub fn lock_existing(p: &Paths) -> Result<Option<Lock>> {
+    if !p.config().exists() || check_secure(&p.dir).is_err() {
+        return Ok(None);
+    }
+    lock(p).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn set_mode(path: &Path, mode: u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = (path, mode);
+    }
+
+    /// Carpeta temporal protegida, como la de la vigilancia.
+    fn temp_paths(name: &str) -> Paths {
+        let dir = std::env::temp_dir().join(format!("hg-conf-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        set_mode(&dir, 0o700);
+        Paths {
+            exe: dir.join("hardware-guard"),
+            dir,
+        }
+    }
+
+    #[test]
+    fn only_one_operation_at_a_time() {
+        let p = temp_paths("candado");
+        let first = lock(&p).unwrap();
+        let e = lock_within(&p, Duration::ZERO).err().unwrap();
+        assert!(e.to_string().contains("en curso"), "{e}");
+        // Quien espera entra en cuanto se libera.
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(first);
+        });
+        drop(lock_within(&p, Duration::from_secs(20)).unwrap());
+        h.join().unwrap();
+        std::fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    /// ATAQUE: un enlace con el nombre del candado, para que el programa abra o
+    /// cree como administrador un archivo elegido por otro.
+    #[cfg(unix)]
+    #[test]
+    fn lock_does_not_follow_links() {
+        let p = temp_paths("enlace");
+        let target = p.dir.join("victima");
+        std::os::unix::fs::symlink(&target, p.lock_file()).unwrap();
+        assert!(lock(&p).is_err());
+        assert!(!target.exists(), "no se crea nada a través del enlace");
+        std::fs::remove_file(p.lock_file()).unwrap();
+        std::fs::write(p.config(), "{}").unwrap();
+        assert!(lock_existing(&p).unwrap().is_some());
+        // Carpeta sin protección: no se usa, pero se puede reinstalar.
+        set_mode(&p.dir, 0o777);
+        assert!(lock(&p).is_err());
+        assert!(lock_existing(&p).unwrap().is_none());
+        std::fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_state_is_reported_not_silently_ignored() {
+        let p = temp_paths("estado");
+        // Que todavía no exista es lo normal.
+        assert_eq!(read_state(&p).unwrap(), State::default());
+        let st = State {
+            revisiones: 7,
+            ..State::default()
+        };
+        save_state(&p, &st).unwrap();
+        assert_eq!(read_state(&p).unwrap(), st);
+        crate::util::write_private(&p.state(), b"{\"revisiones\": 7").unwrap();
+        assert!(read_state(&p).is_err());
+        assert_eq!(load_state(&p), State::default());
+        // Legible por otros usuarios: no se confía en él, y se dice.
+        save_state(&p, &st).unwrap();
+        set_mode(&p.state(), 0o644);
+        assert_eq!(read_state(&p).is_err(), cfg!(unix));
+        std::fs::remove_dir_all(&p.dir).unwrap();
+    }
 
     #[test]
     fn ntfy_parsing() {

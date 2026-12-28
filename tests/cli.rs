@@ -97,6 +97,20 @@ fn full_flow_scan_verify_compare_and_tamper() {
     let comparison = find(&dir, "comparacion-", ".html");
     let o = run(&["verificar", comparison.to_str().unwrap(), "--codigo", &code]);
     assert!(stdout(&o).contains("no fue editado"), "{}", stdout(&o));
+    // Que el "después" fue en vivo solo lo dice el reporte: sin su código no
+    // se confirma (salida 3); con el que mostró la comparación, sí.
+    assert_eq!(o.status.code(), Some(3), "{}", stdout(&o));
+    assert!(stdout(&o).contains("SIN CONFIRMAR"), "{}", stdout(&o));
+    let live_code = &out.split("(código ").nth(1).unwrap()[..19];
+    let o = run(&[
+        "verify",
+        comparison.to_str().unwrap(),
+        "--code",
+        &code,
+        "--after-code",
+        live_code,
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
 
     // Alterar el reporte de comparación: se detecta (salida 3).
     let text = std::fs::read_to_string(&comparison).unwrap();
@@ -117,6 +131,76 @@ fn full_flow_scan_verify_compare_and_tamper() {
     let o = run(&["verificar", tampered.to_str().unwrap(), "--codigo", &code]);
     assert_eq!(o.status.code(), Some(3));
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Verificar una comparación entre dos archivos exige también el código del
+/// "después": sin él, o si no coincide, la salida es 3.
+#[test]
+fn verifying_a_two_file_comparison_checks_the_after_record() {
+    let dir = temp_dir("dos-archivos");
+    let scan = |name: &str| {
+        let d = dir.join(name);
+        let o = run(&["escanear", "--salida", d.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        (find(&d, "escaneo-", ".json"), code_from(&stdout(&o)))
+    };
+    let (before, code) = scan("antes");
+    let (after, code_after) = scan("despues");
+    let d = dir.to_str().unwrap();
+    let (b, a) = (before.to_str().unwrap(), after.to_str().unwrap());
+    let codes = ["--codigo", &code, "--codigo-despues", &code_after];
+    let o = run(&[&["comparar", b, a, "--salida", d][..], &codes].concat());
+    assert_ne!(o.status.code(), Some(1), "{}", stdout(&o));
+    let page = find(&dir, "comparacion-", ".html");
+    let page = page.to_str().unwrap();
+
+    let o = run(&[&["verificar", page][..], &codes].concat());
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let o = run(&["verificar", page, "--codigo", &code]);
+    assert_eq!(o.status.code(), Some(3), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("[!]  Registro «después»"),
+        "{}",
+        stdout(&o)
+    );
+    let wrong = ["--codigo", &code, "--codigo-despues", "AAAA-BBBB-CCCC-DDDD"];
+    let o = run(&[&["verificar", page][..], &wrong].concat());
+    assert_eq!(o.status.code(), Some(3), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("[X]  Registro «después»"),
+        "{}",
+        stdout(&o)
+    );
+    // En un registro suelto esa opción no tiene sentido: se dice, no se ignora.
+    let o = run(&["verificar", b, "--codigo-despues", &code_after]);
+    assert_eq!(o.status.code(), Some(1));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn scan_can_back_up_the_report() {
+    let dir = temp_dir("respaldo");
+    let usb = dir.join("usb");
+    std::fs::create_dir_all(&usb).unwrap();
+    let (d, u) = (dir.to_str().unwrap(), usb.to_str().unwrap());
+    let o = run(&["escanear", "--salida", d, "--respaldo", u]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    // Esa única copia basta para verificar.
+    let copy = find(&usb, "escaneo-", ".html");
+    let code = code_from(&stdout(&o));
+    let o = run(&["verificar", copy.to_str().unwrap(), "--codigo", &code]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    // Si no se pudo respaldar, no termina como si todo estuviera bien.
+    let missing = dir.join("no-existe");
+    let o = run(&[
+        "escanear",
+        "--salida",
+        d,
+        "--respaldo",
+        missing.to_str().unwrap(),
+    ]);
+    assert_ne!(o.status.code(), Some(0));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

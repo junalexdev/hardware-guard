@@ -89,7 +89,7 @@ pub fn base64(bytes: &[u8]) -> String {
 /// mismos datos).
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.as_bytes();
-    if s.len() % 4 != 0 {
+    if !s.len().is_multiple_of(4) {
         return None;
     }
     let val = |c: u8| B64.iter().position(|&x| x == c).map(|p| p as u32);
@@ -164,7 +164,13 @@ pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
     f.write_all(data)?;
     give_to_sudo_user(&f);
-    f.sync_all()
+    f.sync_all()?;
+    // También la carpeta: el archivo suele ir a una USB que se retira enseguida.
+    sync_dir(match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    });
+    Ok(())
 }
 
 /// Crea `dir/stem.ext` o, si existe, `stem-2.ext`, `stem-3.ext`... sin
@@ -188,6 +194,8 @@ pub fn create_unique(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> io::Resu
 
 /// Reemplaza un archivo de forma atómica (archivo temporal + rename) con
 /// permisos solo para el dueño. Para la carpeta protegida del modo vigilancia.
+/// Guarda también la carpeta: sin eso, un corte de luz justo después puede
+/// dejar el archivo anterior aunque el programa ya haya seguido adelante.
 pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let tmp = dir.join(format!(".tmp-{}", hex(&random_bytes::<8>()?)));
@@ -204,24 +212,45 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
         f.sync_all()?;
         std::fs::rename(&tmp, path)
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    match &result {
+        Ok(()) => sync_dir(dir),
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
     result
 }
 
+/// Pide al sistema que guarde en el disco los cambios de nombre de una carpeta.
+/// Si no puede (hay sistemas de archivos que no lo permiten) no es un error: el
+/// archivo ya está completo en su sitio. En Windows no existe esta operación.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 /// Lee un archivo de texto con límite de tamaño. Solo acepta archivos
-/// normales: abrir un FIFO o un dispositivo podría bloquear el programa.
+/// normales: abrir un FIFO o un dispositivo podría bloquear el programa. Se
+/// comprueba antes de abrir (por el bloqueo) y otra vez sobre el archivo ya
+/// abierto, por si lo cambiaron por otro entre medias.
 pub fn read_limited(path: &Path) -> io::Result<String> {
     use std::io::Read;
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_REGULAR));
-    }
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, TOO_LARGE));
-    }
+    let check = |meta: std::fs::Metadata| {
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_REGULAR));
+        }
+        if meta.len() > MAX_FILE_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, TOO_LARGE));
+        }
+        Ok(())
+    };
+    check(std::fs::metadata(path)?)?;
     let f = File::open(path)?;
+    check(f.metadata()?)?;
     let mut s = String::new();
     f.take(MAX_FILE_BYTES + 1).read_to_string(&mut s)?;
     if s.len() as u64 > MAX_FILE_BYTES {
@@ -273,7 +302,7 @@ pub fn describe_io(e: &io::Error) -> String {
 /// Explica un error del sistema al crear, guardar o borrar archivos.
 fn describe_os(e: &io::Error) -> String {
     use io::ErrorKind as K;
-    // Códigos sin un ErrorKind disponible en la versión mínima de Rust (1.80).
+    // Códigos sin un ErrorKind disponible en la versión mínima de Rust (1.89).
     let (full, read_only): (&[i32], &[i32]) = if cfg!(windows) {
         (&[39, 112], &[19])
     } else {

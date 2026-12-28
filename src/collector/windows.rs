@@ -6,6 +6,7 @@
 //! números de serie falsos al escaneo hecho como administrador.
 
 use super::{field, human_bytes, human_bytes_ram, items, milli_wh, number};
+use crate::backup::Drive;
 use crate::model::{
     clean_serial, Component, Kind, Snapshot, COUNTER_BATTERY_CYCLES, COUNTER_POWER_CYCLES,
     COUNTER_POWER_ON_HOURS,
@@ -59,9 +60,9 @@ fn encode_ps(script: &str) -> String {
     crate::util::base64(&bytes)
 }
 
-pub fn collect(s: &mut Snapshot) -> anyhow::Result<()> {
-    let encoded = encode_ps(PS_SCRIPT);
-    let Some(out) = super::run(
+fn run_ps(script: &str) -> Option<String> {
+    let encoded = encode_ps(script);
+    super::run(
         "powershell",
         &[
             "-NoProfile",
@@ -71,7 +72,40 @@ pub fn collect(s: &mut Snapshot) -> anyhow::Result<()> {
             "-EncodedCommand",
             &encoded,
         ],
-    ) else {
+    )
+}
+
+/// Memorias USB y tarjetas SD conectadas (DriveType 2 = extraíble).
+const PS_DRIVES: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$env:PSModulePath = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\Modules'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$r = @{ drives = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2' | ForEach-Object { @{ id = "$($_.DeviceID)"; label = "$($_.VolumeName)" } }) }
+$r | ConvertTo-Json -Depth 3 -Compress
+"#;
+
+pub fn removable_drives() -> Vec<Drive> {
+    let Some(v) = run_ps(PS_DRIVES).and_then(|out| {
+        serde_json::from_str::<Value>(out.trim().trim_start_matches('\u{feff}')).ok()
+    }) else {
+        return Vec::new();
+    };
+    items(v.get("drives"))
+        .into_iter()
+        .filter_map(|d| {
+            let id = field(d, "id");
+            let b = id.as_bytes();
+            // Solo "E:": cualquier otra cosa no es una letra de unidad.
+            (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| Drive {
+                path: format!("{id}\\").into(),
+                label: crate::util::clean_text(&field(d, "label")),
+            })
+        })
+        .collect()
+}
+
+pub fn collect(s: &mut Snapshot) -> anyhow::Result<()> {
+    let Some(out) = run_ps(PS_SCRIPT) else {
         bail!(t!(
             "no se pudo consultar WMI con PowerShell",
             "WMI could not be queried with PowerShell",

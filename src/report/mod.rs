@@ -70,7 +70,7 @@ pub fn evaluate(d: &ComparisonData) -> Result<Evaluated> {
             let code = &after.code;
             c.text = tf!(
                 "No verificado con código: no se puede descartar que sea una copia. Usa --codigo-despues. (código del archivo: {code})",
-                "Not verified with a code: it could be a copy. Use --codigo-despues. (file code: {code})",
+                "Not verified with a code: it could be a copy. Use --after-code. (file code: {code})",
                 "Não verificado com código: pode ser uma cópia. Use --codigo-despues. (código do arquivo: {code})"
             );
         }
@@ -114,4 +114,13 @@ pub fn evaluate(d: &ComparisonData) -> Result<Evaluated> {
         before_check,
         after_check,
     })
+}
+
+/// Por qué conviene fotografiar las piezas sin número de serie propio.
+pub fn photo_advice() -> &'static str {
+    crate::t!(
+        "Estas piezas no tienen un número de serie propio: si las cambian por otras iguales, el programa podría no notarlo. Fotografía sus etiquetas y su aspecto, sin abrir el equipo si no sabes hacerlo.",
+        "These parts have no serial number of their own: if they are swapped for identical ones, the program might not notice. Photograph their labels and appearance; do not open the computer if you do not know how.",
+        "Estas peças não têm um número de série próprio: se forem trocadas por outras iguais, o programa pode não perceber. Fotografe as etiquetas e a aparência delas, sem abrir o computador se você não souber."
+    )
 }

@@ -18,6 +18,42 @@ pub fn is_elevated() -> bool {
     run("id", &["-u"]).is_some_and(|u| u.trim() == "0")
 }
 
+/// Unidades externas montadas en /Volumes. Ahí también aparecen volúmenes del
+/// disco interno e imágenes .dmg: `diskutil` los distingue.
+pub fn removable_drives() -> Vec<crate::backup::Drive> {
+    let Ok(volumes) = std::fs::read_dir("/Volumes") else {
+        return Vec::new();
+    };
+    let mut v: Vec<_> = volumes
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            let path = e.path();
+            path.to_str()
+                .and_then(|p| run("diskutil", &["info", p]))
+                .is_some_and(|info| is_external_volume(&info))
+        })
+        .map(|e| crate::backup::Drive {
+            path: e.path(),
+            label: crate::util::clean_text(&e.file_name().to_string_lossy()),
+        })
+        .collect();
+    v.sort_by(|a, b| a.path.cmp(&b.path));
+    v
+}
+
+/// Según `diskutil info`: conectado por fuera o extraíble, y no una imagen de
+/// disco. Si falta el dato, no se ofrece.
+fn is_external_volume(info: &str) -> bool {
+    let is = |key: &str, value: &str| {
+        info.lines()
+            .filter_map(|l| l.split_once(':'))
+            .any(|(k, v)| k.trim() == key && v.trim() == value)
+    };
+    !is("Protocol", "Disk Image")
+        && (is("Device Location", "External") || is("Removable Media", "Removable"))
+}
+
 pub fn collect(s: &mut Snapshot) -> anyhow::Result<()> {
     // system_profiler entrega los mismos datos con o sin sudo.
     s.elevated = true;
@@ -236,4 +272,36 @@ pub fn collect(s: &mut Snapshot) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_external_volumes_are_offered() {
+        let info = |protocol: &str, media: &str, location: &str| {
+            format!(
+                "   Volume Name:               X\n   Protocol:                  {protocol}\n   Removable Media:           {media}\n   Device Location:           {location}\n"
+            )
+        };
+        assert!(is_external_volume(&info("USB", "Removable", "External")));
+        assert!(is_external_volume(&info("USB", "Fixed", "External")));
+        assert!(is_external_volume(&info(
+            "Secure Digital",
+            "Removable",
+            "Internal"
+        )));
+        assert!(!is_external_volume(&info(
+            "Apple Fabric",
+            "Fixed",
+            "Internal"
+        )));
+        assert!(!is_external_volume(&info(
+            "Disk Image",
+            "Removable",
+            "External"
+        )));
+        assert!(!is_external_volume(""));
+    }
 }

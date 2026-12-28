@@ -123,6 +123,40 @@ fn copied_after_record_is_not_trusted() {
     assert!(!ev.after_check.unwrap().verified);
 }
 
+/// ATAQUE: fabricar un reporte de comparación entre dos archivos con un
+/// "después" falso e incluir su código para que diga "Verificado". Solo cuenta
+/// el código que escribe el usuario al verificar.
+#[test]
+fn code_inside_a_report_does_not_verify_its_after_record() {
+    let (antes, code) = snapshot::seal(&sample()).unwrap();
+    let mut other = sample();
+    other.created += chrono::TimeDelta::days(3);
+    let (despues, forged_code) = snapshot::seal(&other).unwrap();
+    let p = Payload::Comparison(ComparisonData {
+        version: TOOL_VERSION.into(),
+        idioma: Lang::Es,
+        zona: 0,
+        generado: chrono::Utc::now(),
+        antes,
+        despues,
+        codigo_antes: Some(code.clone()),
+        codigo_despues: Some(forged_code.clone()),
+        despues_en_vivo: false,
+    });
+    let page = html::render_comparison(&p.to_bytes()).unwrap().0;
+    let after = |user: Option<&str>| {
+        let v = html::verify(&page, Some(&code), user).unwrap();
+        assert_eq!(v.untouched, Some(true));
+        let html::Content::Comparison { eval, .. } = v.content else {
+            panic!()
+        };
+        eval.after_check.unwrap()
+    };
+    assert!(!after(None).verified);
+    assert_eq!(after(Some(&code)).severity, Severity::Critical);
+    assert!(after(Some(&forged_code)).verified);
+}
+
 fn scan_html(s: &Snapshot) -> String {
     let (registro, _) = snapshot::seal(s).unwrap();
     let p = Payload::Scan(ScanData {
@@ -140,7 +174,10 @@ fn scan_html(s: &Snapshot) -> String {
 #[test]
 fn any_visible_edit_of_a_report_is_detected() {
     let page = scan_html(&sample());
-    assert_eq!(html::verify(&page, None).unwrap().untouched, Some(true));
+    assert_eq!(
+        html::verify(&page, None, None).unwrap().untouched,
+        Some(true)
+    );
     for (from, to) in [
         ("NY12N079", "NY12N080"),
         ("512 GB", "1 TB"),
@@ -150,7 +187,7 @@ fn any_visible_edit_of_a_report_is_detected() {
         let edited = page.replacen(from, to, 1);
         assert_ne!(edited, page);
         assert_eq!(
-            html::verify(&edited, None).unwrap().untouched,
+            html::verify(&edited, None, None).unwrap().untouched,
             Some(false),
             "no se detectó {from} → {to}"
         );
@@ -165,7 +202,7 @@ fn swapped_report_data_fails_user_code() {
     let mut other = sample();
     other.components[0].serial = "OTRA-PLACA".into();
     let page = scan_html(&other);
-    let v = html::verify(&page, Some(&code)).unwrap();
+    let v = html::verify(&page, Some(&code), None).unwrap();
     let html::Content::Scan(l) = v.content else {
         panic!()
     };
@@ -179,7 +216,7 @@ fn second_data_block_is_rejected() {
     let page = scan_html(&sample());
     let extra = evidence::block(b"{}");
     let doubled = page.replacen("</main>", &format!("</main>{extra}"), 1);
-    assert!(html::verify(&doubled, None).is_err());
+    assert!(html::verify(&doubled, None, None).is_err());
 }
 
 /// ATAQUE: inyectar HTML o JavaScript desde el nombre de un dispositivo.
