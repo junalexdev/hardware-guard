@@ -8,7 +8,7 @@
 //! - El token de Telegram nunca aparece en los mensajes de error.
 
 use super::config::{Config, Ntfy, Telegram};
-use crate::tf;
+use crate::{t, tf};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -46,14 +46,209 @@ fn agent(allow_http: bool) -> ureq::Agent {
         .into()
 }
 
-/// Solo una respuesta 2xx significa que el aviso se entregó. Las redirecciones
-/// no se siguen y ureq no las trata como error: hay que comprobarlas aquí.
-fn delivered<B>(resp: ureq::http::Response<B>) -> Result<()> {
-    let status = resp.status();
-    if !status.is_success() {
-        bail!("HTTP {}", status.as_u16());
+/// Servicio al que se envía un aviso: el mismo código HTTP no significa lo
+/// mismo en los dos.
+#[derive(Clone, Copy, PartialEq)]
+enum Service {
+    Ntfy,
+    Telegram,
+}
+
+/// Comprueba la respuesta del servicio y explica el error en el idioma activo.
+/// Solo una respuesta 2xx significa que el aviso se entregó: las redirecciones
+/// no se siguen y ureq no las trata como error.
+fn check_response<B>(
+    service: Service,
+    result: Result<ureq::http::Response<B>, ureq::Error>,
+) -> Result<(), String> {
+    match result {
+        Ok(r) if r.status().is_success() => Ok(()),
+        Ok(r) => Err(describe_status(service, r.status().as_u16())),
+        Err(ureq::Error::StatusCode(code)) => Err(describe_status(service, code)),
+        Err(e) => Err(describe_network(&e)),
     }
-    Ok(())
+}
+
+/// Explica un código HTTP de error. Siempre incluye el número.
+fn describe_status(service: Service, code: u16) -> String {
+    let why = match (service, code) {
+        (Service::Telegram, 401 | 404) => t!(
+            "el token del bot no es válido",
+            "the bot token is not valid",
+            "o token do bot não é válido"
+        ),
+        (Service::Telegram, 400) => t!(
+            "Telegram rechazó el aviso: revisa el número de chat",
+            "Telegram rejected the alert: check the chat number",
+            "o Telegram recusou o aviso: confira o número do chat"
+        ),
+        (Service::Telegram, 403) => t!(
+            "el bot no puede escribir en ese chat: envíale antes un mensaje o desbloquéalo",
+            "the bot cannot write to that chat: send it a message first or unblock it",
+            "o bot não pode escrever nesse chat: envie antes uma mensagem a ele ou desbloqueie-o"
+        ),
+        (Service::Ntfy, 401 | 403) => t!(
+            "el servidor no permite publicar en ese tema: revisa el token",
+            "the server does not allow publishing to that topic: check the token",
+            "o servidor não permite publicar nesse tópico: confira o token"
+        ),
+        (_, 300..=399) => t!(
+            "el servidor redirige a otra dirección: revisa la URL",
+            "the server redirects to another address: check the URL",
+            "o servidor redireciona para outro endereço: confira a URL"
+        ),
+        (_, 429) => t!(
+            "demasiados avisos en poco tiempo",
+            "too many alerts in a short time",
+            "avisos demais em pouco tempo"
+        ),
+        (_, 500..=599) => t!(
+            "el servidor tiene un problema",
+            "the server has a problem",
+            "o servidor está com um problema"
+        ),
+        _ => t!(
+            "el servidor rechazó el aviso",
+            "the server rejected the alert",
+            "o servidor recusou o aviso"
+        ),
+    };
+    format!("{why} (HTTP {code})")
+}
+
+fn timed_out() -> &'static str {
+    t!(
+        "el servidor no respondió a tiempo",
+        "the server did not respond in time",
+        "o servidor não respondeu a tempo"
+    )
+}
+
+fn host_not_found() -> &'static str {
+    t!(
+        "no se encontró el servidor: puede que no haya internet",
+        "the server was not found: there may be no internet connection",
+        "o servidor não foi encontrado: talvez não haja internet"
+    )
+}
+
+/// Explica un error de conexión. Lo que no se reconoce se muestra con su
+/// detalle técnico: ocultarlo dejaría sin pistas.
+fn describe_network(e: &ureq::Error) -> String {
+    use ureq::Error as E;
+    match e {
+        E::Io(e) => describe_connection(e),
+        E::Rustls(e) => describe_tls(e),
+        E::Timeout(_) => timed_out().into(),
+        E::HostNotFound => host_not_found().into(),
+        E::ConnectionFailed => connection_failed().into(),
+        E::RequireHttpsOnly(_) => t!(
+            "la dirección no usa https",
+            "the address does not use https",
+            "o endereço não usa https"
+        )
+        .into(),
+        other => unknown(other),
+    }
+}
+
+fn connection_failed() -> &'static str {
+    t!(
+        "no se pudo conectar con el servidor",
+        "could not connect to the server",
+        "não foi possível conectar ao servidor"
+    )
+}
+
+fn unknown(e: &dyn std::fmt::Display) -> String {
+    let e = crate::util::clean_text(&e.to_string());
+    tf!(
+        "error de red ({e})",
+        "network error ({e})",
+        "erro de rede ({e})"
+    )
+}
+
+fn describe_connection(e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    // Un certificado rechazado llega envuelto en un error de lectura.
+    if let Some(tls) = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        return describe_tls(tls);
+    }
+    // "Red o equipo inalcanzable" no tiene ErrorKind en la versión mínima de
+    // Rust (1.80): se reconoce por su código en cada sistema.
+    let unreachable: &[i32] = if cfg!(windows) {
+        &[10051, 10065]
+    } else if cfg!(target_os = "macos") {
+        &[51, 65]
+    } else {
+        &[101, 113]
+    };
+    if e.raw_os_error().is_some_and(|c| unreachable.contains(&c)) {
+        return t!(
+            "no hay conexión de red",
+            "there is no network connection",
+            "não há conexão de rede"
+        )
+        .into();
+    }
+    match e.kind() {
+        K::ConnectionRefused => t!(
+            "el servidor rechazó la conexión",
+            "the server refused the connection",
+            "o servidor recusou a conexão"
+        )
+        .into(),
+        K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe | K::UnexpectedEof => t!(
+            "la conexión se cortó",
+            "the connection was interrupted",
+            "a conexão foi interrompida"
+        )
+        .into(),
+        K::TimedOut | K::WouldBlock => timed_out().into(),
+        // Rust no da un tipo propio al fallo de DNS: en Unix usa este texto
+        // fijo y en Windows, los códigos de Winsock.
+        _ if e.to_string().starts_with("failed to lookup address")
+            || (cfg!(windows)
+                && e.raw_os_error()
+                    .is_some_and(|c| (11001..=11004).contains(&c))) =>
+        {
+            host_not_found().into()
+        }
+        _ => unknown(e),
+    }
+}
+
+/// Explica un fallo de la conexión segura.
+fn describe_tls(e: &rustls::Error) -> String {
+    use rustls::CertificateError as C;
+    match e {
+        rustls::Error::InvalidCertificate(
+            C::Expired | C::ExpiredContext { .. } | C::NotValidYet | C::NotValidYetContext { .. },
+        ) => t!(
+            "el certificado del servidor no vale en esta fecha: revisa la fecha y la hora del equipo",
+            "the server's certificate is not valid on this date: check the computer's date and time",
+            "o certificado do servidor não vale nesta data: confira a data e a hora do computador"
+        )
+        .into(),
+        rustls::Error::InvalidCertificate(_) => t!(
+            "el certificado del servidor no es de confianza: algo podría estar interceptando la conexión",
+            "the server's certificate is not trusted: something may be intercepting the connection",
+            "o certificado do servidor não é confiável: algo pode estar interceptando a conexão"
+        )
+        .into(),
+        other => {
+            let other = crate::util::clean_text(&other.to_string());
+            tf!(
+                "falló la conexión segura ({other})",
+                "the secure connection failed ({other})",
+                "a conexão segura falhou ({other})"
+            )
+        }
+    }
 }
 
 /// Envía un aviso por ntfy: JSON a la raíz del servidor (el tema va en el cuerpo).
@@ -74,9 +269,7 @@ fn send_ntfy(n: &Ntfy, m: &Message) -> Result<()> {
     if let Some(t) = n.token.as_deref().filter(|t| !t.is_empty()) {
         req = req.header("Authorization", &format!("Bearer {t}"));
     }
-    req.send(body.to_string())
-        .map_err(anyhow::Error::from)
-        .and_then(delivered)
+    check_response(Service::Ntfy, req.send(body.to_string()))
         .map_err(|e| anyhow!("ntfy ({}): {e}", n.servidor))
 }
 
@@ -88,14 +281,13 @@ fn send_telegram(t: &Telegram, m: &Message) -> Result<()> {
         "text": format!("{}\n\n{}", m.titulo, m.texto),
         "disable_web_page_preview": true,
     });
-    agent(false)
+    let sent = agent(false)
         .post(&url)
         .header("Content-Type", "application/json")
-        .send(body.to_string())
-        .map_err(anyhow::Error::from)
-        .and_then(delivered)
-        // El error podría incluir la URL con el token: se oculta.
-        .map_err(|e| anyhow!("Telegram: {}", e.to_string().replace(&t.token, "***")))
+        .send(body.to_string());
+    check_response(Service::Telegram, sent)
+        // El detalle técnico de un error podría incluir la URL con el token: se oculta.
+        .map_err(|e| anyhow!("Telegram: {}", e.replace(&t.token, "***")))
 }
 
 /// Envía el aviso por todos los canales configurados. Basta con que llegue
@@ -257,10 +449,60 @@ mod tests {
     }
 
     #[test]
+    fn refused_connection_is_explained_in_every_language() {
+        use crate::i18n::{with, Lang};
+        // Se reserva un puerto y se suelta: nadie escucha en él.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        drop(l);
+        for (lang, text) in [
+            (Lang::Es, "el servidor rechazó la conexión"),
+            (Lang::En, "the server refused the connection"),
+            (Lang::Pt, "o servidor recusou a conexão"),
+        ] {
+            let e = with(lang, || send(&cfg(&url), &msg()).unwrap_err().to_string());
+            assert_eq!(e, format!("ntfy ({url}): {text}"));
+        }
+    }
+
+    #[test]
+    fn http_codes_are_explained_per_service() {
+        let (url, h) = server(403);
+        let e = send(&cfg(&url), &msg()).unwrap_err().to_string();
+        assert!(e.contains("revisa el token (HTTP 403)"), "{e}");
+        h.join().unwrap();
+        assert!(describe_status(Service::Telegram, 403).contains("desbloquéalo"));
+        assert!(describe_status(Service::Telegram, 404).contains("token del bot"));
+        assert!(describe_status(Service::Ntfy, 404).contains("(HTTP 404)"));
+        assert!(describe_status(Service::Ntfy, 503).contains("tiene un problema"));
+    }
+
+    #[test]
+    fn connection_problems_are_explained() {
+        use rustls::CertificateError as C;
+        use std::io::{Error as Io, ErrorKind as K};
+        let cert = |c| Io::new(K::InvalidData, rustls::Error::InvalidCertificate(c));
+        let dns = "failed to lookup address information: Temporary failure in name resolution";
+        for (e, text) in [
+            (cert(C::Expired), "revisa la fecha"),
+            (cert(C::UnknownIssuer), "no es de confianza"),
+            (Io::from(K::UnexpectedEof), "se cortó"),
+            (Io::from(K::TimedOut), "a tiempo"),
+            (Io::other(dns), "no haya internet"),
+            // Lo desconocido conserva el detalle técnico.
+            (Io::other("algo raro"), "error de red (algo raro)"),
+        ] {
+            let got = describe_network(&ureq::Error::Io(e));
+            assert!(got.contains(text), "{got}");
+        }
+        assert!(describe_network(&ureq::Error::HostNotFound).contains("no haya internet"));
+    }
+
+    #[test]
     fn plain_http_to_internet_is_refused() {
         let mut c = cfg("http://127.0.0.1:9");
         c.ntfy.as_mut().unwrap().servidor = "http://ntfy.sh".into();
         let err = send(&c, &msg()).unwrap_err().to_string();
-        assert!(!err.is_empty());
+        assert!(err.contains("https"), "{err}");
     }
 }
