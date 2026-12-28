@@ -1,6 +1,6 @@
 # Cambios
 
-## Sin publicar
+## 0.3.3 — 2026-12-27
 
 - Vigilancia: los errores al enviar un aviso se explican en el idioma del usuario y dicen
   qué revisar (sin internet, token no válido, chat equivocado, fecha del equipo…). Antes
