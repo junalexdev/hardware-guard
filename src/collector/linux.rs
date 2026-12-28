@@ -309,6 +309,7 @@ fn disks(s: &mut Snapshot) {
             || name.is_empty()
             || name.contains('/')
             || name.contains("..")
+            || is_sd_card(Path::new("/sys/block"), &name)
         {
             continue; // discos virtuales, memorias USB y tarjetas SD no son parte del equipo
         }
@@ -328,6 +329,14 @@ fn disks(s: &mut Snapshot) {
         }
         s.add(c);
     }
+}
+
+/// Tarjeta SD en un lector integrado. lsblk no siempre la marca como
+/// extraíble: para el kernel, lo que se quita es el dispositivo entero y no el
+/// medio. El tipo distingue una SD ("SD", "SDcombo") de una memoria eMMC
+/// soldada ("MMC"), que sí es parte del equipo.
+fn is_sd_card(sys_block: &Path, name: &str) -> bool {
+    name.starts_with("mmcblk") && read(sys_block.join(name).join("device/type")).starts_with("SD")
 }
 
 fn read_smart(s: &mut Snapshot, dev: &str, c: &mut Component) {
@@ -587,6 +596,19 @@ mod tests {
                 "Device 3f1a"
             ]
         );
+    }
+
+    #[test]
+    fn sd_cards_are_not_internal_disks() {
+        let sys = std::env::temp_dir().join(format!("hg-sys-{}", std::process::id()));
+        for (name, kind) in [("mmcblk0", "MMC\n"), ("mmcblk1", "SD\n"), ("sda", "0\n")] {
+            let d = sys.join(name).join("device");
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("type"), kind).unwrap();
+        }
+        let found = ["mmcblk0", "mmcblk1", "mmcblk2", "sda"].map(|n| is_sd_card(&sys, n));
+        fs::remove_dir_all(&sys).unwrap();
+        assert_eq!(found, [false, true, false, false]);
     }
 
     #[test]

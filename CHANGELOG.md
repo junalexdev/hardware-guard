@@ -1,5 +1,60 @@
 # Cambios
 
+## 0.3.2 — 2026-12-27
+
+Correcciones de una revisión completa del código.
+
+### Comparación
+
+- Comparar escaneos hechos desde sistemas operativos distintos (por ejemplo, Windows
+  y una USB de Linux) daba siempre "cambios importantes". Ahora solo se compara lo que
+  ambos informan igual y el veredicto es "comparación parcial"; un cambio comprobable
+  (número de serie de la RAM, IDs PCI, tamaño del disco…) sigue siendo crítico.
+- Un nombre distinto de la tarjeta gráfica o de red con los mismos IDs PCI (al actualizar
+  `pci.ids` o el controlador) es informativo; antes era crítico.
+- Conectar otro monitor externo en el mismo puerto es un aviso y no genera alerta.
+- Las notas de "posible reemplazo" no repiten el fabricante, revelan letras parecidas de
+  otros alfabetos y se limitan a 4 candidatos por pieza.
+- Linux: una tarjeta SD en un lector integrado ya no se registra como disco interno.
+
+### Vigilancia
+
+- Aceptar cambios sin internet ya no pierde el aviso ni borra los que estaban pendientes.
+- Reinstalar avisa al canal que había antes y conserva sus avisos pendientes.
+- El mismo problema ya no se repite en cada revisión porque suban las horas de uso del
+  disco, ni por usar `--latido` (que ahora lo recuerda una vez al día).
+- Los avisos se guardan antes de enviarlos, y la espera sin internet es de 10 minutos en
+  total, no por cada aviso.
+- Una redirección del servidor de avisos ya no cuenta como "aviso enviado".
+
+### Mensajes
+
+- Los errores al guardar archivos y los de registros dañados se muestran en el idioma del
+  usuario (antes: "Permission denied (os error 13)").
+
+### Lanzador
+
+- `iniciar.sh` ya no repite el programa sin permisos cuando hay cambios críticos.
+
+## 0.3.1 — 2026-12-22
+
+Correcciones de un análisis QA con el programa real.
+
+- **Veracidad:** si un tipo de pieza (por ejemplo, la RAM sin sudo) no se pudo leer
+  en ninguno de los dos escaneos, el resultado decía "sin cambios". Ahora aparece
+  como "no se pudo comparar" y el veredicto es "comparación incompleta".
+- Una comparación en la que algún escaneo se hizo sin permisos de administrador
+  nunca se da por completa, y ya no se afirma que una pieza "no informa número de
+  serie" cuando en realidad no se pudo leer.
+- Si el código escrito difiere en 1 o 2 caracteres, se sugiere revisar la foto.
+- Mensajes de error del sistema y de la línea de comandos traducidos (antes
+  salían en inglés: "No such file or directory", "unrecognized subcommand"…), con
+  sugerencias para comandos mal escritos.
+- Ayuda de la línea de comandos traducida por completo ("Uso", "Opciones"…).
+- Menú: una opción no válida muestra un aviso en lugar de pedir "Enter".
+- Los nombres no repiten el fabricante ("HP HP Laptop" → "HP Laptop";
+  "AuthenticAMD" → "AMD").
+
 ## 0.3.0 — 2026-12-21
 
 ### Interfaz e idiomas

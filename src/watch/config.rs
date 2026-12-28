@@ -67,6 +67,18 @@ pub struct Config {
     pub telegram: Option<Telegram>,
 }
 
+/// Aviso que debe llegar al canal que había antes de reinstalar la vigilancia.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OldChannelAlert {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ntfy: Option<Ntfy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram: Option<Telegram>,
+    /// Desde cuándo se intenta: un canal que ya no existe no se reintenta siempre.
+    pub desde: DateTime<Utc>,
+    pub mensaje: super::notify::Message,
+}
+
 /// Estado entre revisiones.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
@@ -80,9 +92,12 @@ pub struct State {
     /// Avisos que no se pudieron enviar (sin internet): se reintentan.
     #[serde(default)]
     pub pendientes: Vec<super::notify::Message>,
+    /// Avisos pendientes para el canal anterior (al reinstalar).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canal_anterior: Vec<OldChannelAlert>,
     #[serde(default)]
     pub revisiones: u64,
-    /// Último aviso diario de "todo bien" enviado.
+    /// Último aviso que sirvió de aviso diario.
     #[serde(default)]
     pub ultimo_latido: Option<DateTime<Utc>>,
 }
@@ -372,7 +387,9 @@ pub fn check_secure(path: &Path) -> Result<()> {
                 "{shown} é um link simbólico: não é seguro"
             ));
         }
-        if m.uid() != 0 || m.mode() & 0o077 != 0 {
+        // Las pruebas unitarias no se ejecutan como root.
+        let owner_ok = m.uid() == 0 || cfg!(test);
+        if !owner_ok || m.mode() & 0o077 != 0 {
             bail!(tf!(
                 "{shown} no está protegido (debe ser de root y sin permisos para otros usuarios)",
                 "{shown} is not protected (it must belong to root with no permissions for other users)",

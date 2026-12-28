@@ -166,6 +166,7 @@ pub fn parse(data: &str) -> Result<Loaded> {
     }
     let data = data.trim_start_matches('\u{feff}');
     let f: FileIn = serde_json::from_str(data).map_err(|e| {
+        let e = describe_json(&e);
         anyhow!(tf!(
             "el archivo no es un registro válido ({e})",
             "the file is not a valid record ({e})",
@@ -182,6 +183,7 @@ pub fn parse(data: &str) -> Result<Loaded> {
     let canonical = compact(raw.get());
     let (sum, code) = digest(&canonical);
     let mut snapshot: Snapshot = serde_json::from_slice(&canonical).map_err(|e| {
+        let e = describe_inner_json(&e);
         anyhow!(tf!(
             "el escaneo está dañado ({e})",
             "the scan is damaged ({e})",
@@ -243,15 +245,58 @@ pub fn record_text(data: &str) -> Result<String> {
     }
 }
 
+/// Explica un error de JSON en el idioma del usuario, con su posición.
+pub fn describe_json(e: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let (line, col) = (e.line(), e.column());
+    match e.classify() {
+        Category::Eof if line <= 1 && col == 0 => {
+            t!("está vacío", "it is empty", "está vazio").into()
+        }
+        Category::Eof => t!(
+            "está incompleto: se cortó antes de terminar",
+            "it is incomplete: it was cut off before the end",
+            "está incompleto: foi cortado antes do fim"
+        )
+        .into(),
+        Category::Syntax => tf!(
+            "formato no válido en la línea {line}, columna {col}",
+            "invalid format at line {line}, column {col}",
+            "formato inválido na linha {line}, coluna {col}"
+        ),
+        Category::Data => tf!(
+            "un dato no tiene el tipo esperado en la línea {line}, columna {col}",
+            "a value does not have the expected type at line {line}, column {col}",
+            "um dado não tem o tipo esperado na linha {line}, coluna {col}"
+        ),
+        Category::Io => e.to_string(),
+    }
+}
+
+/// Como [`describe_json`], para datos que están dentro de otro archivo: la
+/// línea y la columna no corresponden a nada que el usuario pueda buscar.
+pub fn describe_inner_json(e: &serde_json::Error) -> &'static str {
+    if e.is_data() {
+        t!(
+            "falta un dato o no tiene el tipo esperado",
+            "a value is missing or does not have the expected type",
+            "falta um dado ou ele não tem o tipo esperado"
+        )
+    } else {
+        t!("formato no válido", "invalid format", "formato inválido")
+    }
+}
+
 /// Lee un archivo de escaneo (.json o reporte .html).
 pub fn load(path: &Path) -> Result<Loaded> {
     let shown = crate::util::show_path(path);
-    let data = crate::util::read_limited(path).with_context(|| {
-        tf!(
-            "no se pudo leer {shown}",
-            "could not read {shown}",
-            "não foi possível ler {shown}"
-        )
+    let data = crate::util::read_limited(path).map_err(|e| {
+        let e = crate::util::describe_io(&e);
+        anyhow!(tf!(
+            "no se pudo leer {shown}: {e}",
+            "could not read {shown}: {e}",
+            "não foi possível ler {shown}: {e}"
+        ))
     })?;
     parse_any(&data).with_context(|| {
         tf!(
@@ -299,12 +344,30 @@ pub fn check(l: &Loaded, user_code: Option<&str>) -> Integrity {
         ),
         Some(c) => {
             let typed = normalize_code(c);
+            let mut msg = tf!(
+                "NO coincide: anotaste {typed} pero el archivo da {code}. El registro fue reemplazado o modificado",
+                "Does NOT match: you wrote down {typed} but the file gives {code}. The record was replaced or modified",
+                "NÃO coincide: você anotou {typed} mas o arquivo dá {code}. O registro foi substituído ou modificado"
+            );
+            // Uno o dos caracteres distintos: casi seguro es un error al
+            // copiar. Falsificar un registro con un código tan parecido es
+            // tan imposible como con uno igual, así que la pista es segura.
+            let n = typed.chars().zip(code.chars()).filter(|(a, b)| a != b).count();
+            if n == 1 {
+                msg.push_str(t!(
+                    " (solo difiere 1 carácter: revisa la foto por si te equivocaste al escribirlo)",
+                    " (only 1 character differs: check your photo in case you mistyped it)",
+                    " (só 1 caractere difere: confira a foto caso tenha digitado errado)"
+                ));
+            } else if n == 2 {
+                msg.push_str(t!(
+                    " (solo difieren 2 caracteres: revisa la foto por si te equivocaste al escribirlo)",
+                    " (only 2 characters differ: check your photo in case you mistyped it)",
+                    " (só 2 caracteres diferem: confira a foto caso tenha digitado errado)"
+                ));
+            }
             (
-                tf!(
-                    "NO coincide: anotaste {typed} pero el archivo da {code}. El registro fue reemplazado o modificado",
-                    "Does NOT match: you wrote down {typed} but the file gives {code}. The record was replaced or modified",
-                    "NÃO coincide: você anotou {typed} mas o arquivo dá {code}. O registro foi substituído ou modificado"
-                ),
+                msg,
                 Severity::Critical,
                 false,
             )
@@ -477,6 +540,15 @@ mod tests {
         let (data, _) = seal(&s).unwrap();
         assert!(parse(&data).is_err());
         assert!(parse(&" ".repeat(5 * 1024 * 1024)).is_err());
+    }
+
+    #[test]
+    fn damaged_scan_is_explained_in_the_users_language() {
+        let e = parse(r#"{"escaneo":{"formato":"uno"}}"#).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "el escaneo está dañado (falta un dato o no tiene el tipo esperado)"
+        );
     }
 
     #[test]

@@ -78,6 +78,7 @@ impl Payload {
     /// Interpreta los bytes incluidos en un reporte.
     pub fn from_bytes(b: &[u8]) -> Result<Payload> {
         serde_json::from_slice(b).map_err(|e| {
+            let e = crate::snapshot::describe_inner_json(&e);
             anyhow!(tf!(
                 "los datos del reporte están dañados ({e})",
                 "the report's data is damaged ({e})",

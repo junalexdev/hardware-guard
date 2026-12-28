@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use hardware_guard::compare::{Report, Severity};
 use hardware_guard::i18n::{self, Lang};
@@ -122,7 +122,16 @@ fn localized_command() -> clap::Command {
         "Open the HTML report when done",
         "Abre o relatório HTML ao terminar"
     );
-    Cli::command()
+    let cmd = Cli::command()
+        .disable_help_subcommand(true)
+        .disable_version_flag(true)
+        .arg(
+            clap::Arg::new("version")
+                .short('V')
+                .long("version")
+                .action(clap::ArgAction::Version)
+                .help(t!("Muestra la versión", "Print version", "Mostra a versão")),
+        )
         .about(t!(
             "Detecta si cambiaron piezas de tu computadora mientras estuvo en el servicio técnico",
             "Detects whether parts of your computer were changed while it was at the repair shop",
@@ -285,7 +294,119 @@ fn localized_command() -> clap::Command {
                     "Desativa a vigilância (avisa antes pelo canal configurado)"
                 ))
             })
-        })
+        });
+    localize_tree(cmd)
+}
+
+/// Traduce los textos fijos de clap ("Usage", "Options", "Print help"...) en
+/// el comando y en todos sus subcomandos.
+fn localize_tree(mut cmd: clap::Command) -> clap::Command {
+    let usage = t!("Uso:", "Usage:", "Uso:");
+    cmd = cmd
+        .help_template(format!(
+            "{{before-help}}{{about-with-newline}}\n{usage} {{usage}}\n\n{{all-args}}{{after-help}}"
+        ))
+        .subcommand_help_heading(t!("Comandos", "Commands", "Comandos"))
+        .disable_help_flag(true)
+        .arg(
+            clap::Arg::new("help")
+                .short('h')
+                .long("help")
+                .action(clap::ArgAction::Help)
+                .help(t!("Muestra esta ayuda", "Print help", "Mostra esta ajuda")),
+        )
+        .mut_args(|a| {
+            let heading = if a.is_positional() {
+                t!("Argumentos", "Arguments", "Argumentos")
+            } else {
+                t!("Opciones", "Options", "Opções")
+            };
+            a.help_heading(heading)
+        });
+    for sc in cmd.get_subcommands_mut() {
+        *sc = localize_tree(std::mem::take(sc));
+    }
+    cmd
+}
+
+/// Muestra un error de uso de clap en el idioma del usuario y termina (con
+/// el código 2 de clap). La ayuda y la versión salen tal cual.
+fn usage_error(e: clap::Error) -> ! {
+    use clap::error::{ContextKind, ErrorKind};
+    if matches!(
+        e.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    ) || i18n::get() == Lang::En
+    {
+        e.exit()
+    }
+    let ctx = |k: ContextKind| e.get(k).map(|v| util::clean_text(&v.to_string()));
+    let x = ctx(ContextKind::InvalidArg)
+        .or_else(|| ctx(ContextKind::InvalidSubcommand))
+        .unwrap_or_default();
+    let msg = match e.kind() {
+        ErrorKind::InvalidSubcommand => tf!(
+            "comando desconocido «{x}»",
+            "unknown command «{x}»",
+            "comando desconhecido «{x}»"
+        ),
+        ErrorKind::UnknownArgument if !x.starts_with('-') => tf!(
+            "sobra el argumento «{x}» (si una ruta tiene espacios, ponla entre comillas)",
+            "unexpected extra argument «{x}» (put paths with spaces in quotes)",
+            "argumento a mais «{x}» (se um caminho tiver espaços, coloque-o entre aspas)"
+        ),
+        ErrorKind::UnknownArgument => tf!(
+            "opción desconocida «{x}»",
+            "unknown option «{x}»",
+            "opção desconhecida «{x}»"
+        ),
+        ErrorKind::MissingRequiredArgument => tf!(
+            "falta un dato obligatorio: {x}",
+            "a required value is missing: {x}",
+            "falta um dado obrigatório: {x}"
+        ),
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation => tf!(
+            "valor no válido para {x}",
+            "invalid value for {x}",
+            "valor inválido para {x}"
+        ),
+        ErrorKind::MissingSubcommand => t!(
+            "falta el comando",
+            "a command is missing",
+            "falta o comando"
+        )
+        .into(),
+        ErrorKind::ArgumentConflict => tf!(
+            "{x} no se puede usar junto con otra opción indicada",
+            "{x} cannot be used with another given option",
+            "{x} não pode ser usado junto com outra opção indicada"
+        ),
+        _ => e.exit(),
+    };
+    eprintln!("{} {msg}", term::red("Error:"));
+    let suggestion =
+        ctx(ContextKind::SuggestedSubcommand).or_else(|| ctx(ContextKind::SuggestedArg));
+    if let Some(sug) = suggestion.map(|s| s.replace(", ", "» / «")) {
+        eprintln!(
+            "{}",
+            tf!(
+                "¿Quisiste decir «{sug}»?",
+                "Did you mean «{sug}»?",
+                "Você quis dizer «{sug}»?"
+            )
+        );
+    }
+    eprintln!(
+        "{}",
+        t!(
+            "Usa «hardware-guard --help» para ver los comandos y opciones.",
+            "Use «hardware-guard --help» to see the commands and options.",
+            "Use «hardware-guard --help» para ver os comandos e opções."
+        )
+    );
+    std::process::exit(2)
 }
 
 /// Busca `--idioma`/`--lang` antes de que clap lea los argumentos, para que
@@ -307,7 +428,10 @@ fn language_from_args() -> Option<Lang> {
 
 fn main() -> ExitCode {
     i18n::set(language_from_args().unwrap_or_else(i18n::detect));
-    let matches = localized_command().get_matches();
+    let matches = match localized_command().try_get_matches() {
+        Ok(m) => m,
+        Err(e) => usage_error(e),
+    };
     let cli = match Cli::from_arg_matches(&matches) {
         Ok(c) => c,
         Err(e) => e.exit(),
@@ -316,7 +440,15 @@ fn main() -> ExitCode {
         match Lang::parse(l) {
             Some(l) => i18n::set(l),
             None => {
-                eprintln!("{} es, en, pt", term::red("--idioma:"));
+                eprintln!(
+                    "{} {}",
+                    term::red("Error:"),
+                    tf!(
+                        "idioma «{l}» no disponible; usa es, en o pt",
+                        "language «{l}» is not available; use es, en or pt",
+                        "idioma «{l}» indisponível; use es, en ou pt"
+                    )
+                );
                 return ExitCode::FAILURE;
             }
         }
@@ -362,7 +494,7 @@ fn print_error(e: &anyhow::Error) {
     eprintln!(
         "{} {}",
         term::red(t!("Error:", "Error:", "Erro:")),
-        util::clean_text(&format!("{e:#}"))
+        util::describe_error(e)
     );
 }
 
@@ -388,6 +520,18 @@ fn default_out_dir() -> PathBuf {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .unwrap_or(cwd)
+}
+
+/// Crea la carpeta de salida si no existe.
+fn make_out_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| {
+        let d = util::show_path(dir);
+        tf!(
+            "no se pudo crear la carpeta {d}",
+            "could not create the folder {d}",
+            "não foi possível criar a pasta {d}"
+        )
+    })
 }
 
 /// Abre un archivo con el programa predeterminado (el navegador, para HTML).
@@ -460,7 +604,7 @@ fn scan_and_save(out_dir: &Path, prefix: &str) -> Result<Scan> {
         ))
     );
     let snap = collector::collect()?;
-    std::fs::create_dir_all(out_dir)?;
+    make_out_dir(out_dir)?;
     let (record, code) = snapshot::seal(&snap)?;
     let json = snapshot::save_sealed(out_dir, &snapshot::file_stem(&snap, prefix), &record)?;
     let payload = Payload::Scan(ScanData {
@@ -543,6 +687,7 @@ fn validate_code_arg(c: Option<&str>) -> Result<Option<String>> {
 fn read_record(path: &Path) -> Result<String> {
     let shown = util::show_path(path);
     let data = util::read_limited(path).map_err(|e| {
+        let e = util::describe_io(&e);
         anyhow::anyhow!(tf!(
             "no se pudo leer {shown}: {e}",
             "could not read {shown}: {e}",
@@ -592,7 +737,7 @@ fn run_comparison(
     })
     .to_bytes();
     let (page, ev) = html::render_comparison(&payload)?;
-    std::fs::create_dir_all(out_dir)?;
+    make_out_dir(out_dir)?;
     let html_path = html::save(out_dir, &format!("comparacion-{}", timestamp()), &page)?;
     term::print_comparison(&ev.report);
     println!();
@@ -645,6 +790,7 @@ fn cmd_verify(path: &Path, code: Option<&str>) -> Result<ExitCode> {
     let code = validate_code_arg(code)?;
     let data = util::read_limited(path).map_err(|e| {
         let shown = util::show_path(path);
+        let e = util::describe_io(&e);
         anyhow::anyhow!(tf!(
             "no se pudo leer {shown}: {e}",
             "could not read {shown}: {e}",
@@ -1335,7 +1481,7 @@ fn show_records(out_dir: &Path) {
             Err(e) => println!(
                 "  {}  {}",
                 file_name(&f),
-                term::red(&util::clean_text(&format!("{e:#}")))
+                term::red(&util::describe_error(&e))
             ),
         }
     }
@@ -1368,8 +1514,9 @@ CÓMO LEER EL RESULTADO
 
 QUÉ NO PUEDE HACER (sé honesto contigo mismo)
   · Si el técnico controla el sistema operativo, podría falsear lo que ve el
-    programa. Para máxima seguridad, compara arrancando desde una USB de
-    Linux «live» con una copia de Hardware Guard descargada de GitHub.
+    programa. Para máxima seguridad, arranca desde una USB de Linux «live»
+    con una copia de Hardware Guard descargada de GitHub, y haz desde ella
+    los DOS escaneos: entre Windows y Linux la comparación es parcial.
   · Comprueba la huella del programa (opción «info») con el archivo
     SHA256SUMS publicado: así sabes que nadie reemplazó el programa.",
             "HOW IT WORKS
@@ -1387,8 +1534,9 @@ HOW TO READ THE RESULT
 
 WHAT IT CANNOT DO (be honest with yourself)
   · If the technician controls the operating system, they could fake what the
-    program sees. For maximum security, compare by booting a «live» Linux USB
-    with a copy of Hardware Guard downloaded from GitHub.
+    program sees. For maximum security, boot a «live» Linux USB with a copy
+    of Hardware Guard downloaded from GitHub, and run BOTH scans from it:
+    between Windows and Linux the comparison is only partial.
   · Check the program's fingerprint (option «info») against the published
     SHA256SUMS file: that way you know nobody replaced the program.",
             "COMO FUNCIONA
@@ -1406,8 +1554,9 @@ COMO LER O RESULTADO
 
 O QUE ELE NÃO PODE FAZER (seja honesto consigo mesmo)
   · Se o técnico controla o sistema operacional, ele poderia falsear o que o
-    programa vê. Para segurança máxima, compare iniciando um pendrive Linux
-    «live» com uma cópia do Hardware Guard baixada do GitHub.
+    programa vê. Para segurança máxima, inicie um pendrive Linux «live» com
+    uma cópia do Hardware Guard baixada do GitHub e faça nele as DUAS
+    varreduras: entre Windows e Linux a comparação é só parcial.
   · Confira a impressão digital do programa (opção «info») com o arquivo
     SHA256SUMS publicado: assim você sabe que ninguém trocou o programa."
         )
@@ -1582,8 +1731,27 @@ fn interactive() {
         )) else {
             return;
         };
+        let choice = choice.to_lowercase();
         if matches!(choice.as_str(), "0" | "q" | "salir" | "exit" | "sair") {
             return;
+        }
+        if choice.is_empty() {
+            continue;
+        }
+        if !matches!(
+            choice.as_str(),
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8"
+        ) {
+            let choice = util::clean_text(&choice);
+            println!(
+                "{}",
+                term::yellow(&tf!(
+                    "«{choice}» no es una opción: escribe un número del 0 al 8.",
+                    "«{choice}» is not an option: type a number from 0 to 8.",
+                    "«{choice}» não é uma opção: digite um número de 0 a 8."
+                ))
+            );
+            continue;
         }
         if let Err(e) = menu_action(&choice, &out_dir, elevated) {
             print_error(&e);
