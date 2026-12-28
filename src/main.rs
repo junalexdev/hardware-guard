@@ -13,8 +13,8 @@ use hardware_guard::model::{Snapshot, TOOL_NAME, TOOL_VERSION};
 use hardware_guard::report::evidence::{self, ComparisonData, Payload, ScanData};
 use hardware_guard::report::{html, terminal as term};
 use hardware_guard::watch::{self, config as wcfg};
-use hardware_guard::{collector, snapshot, t, tf, util};
-use std::io::{self, BufRead, Write};
+use hardware_guard::{backup, collector, snapshot, t, tf, util};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -38,6 +38,8 @@ enum Cmd {
     Escanear {
         #[arg(short, long, value_name = "DIR")]
         salida: Option<PathBuf>,
+        #[arg(short, long, visible_alias = "backup", value_name = "DIR")]
+        respaldo: Option<PathBuf>,
         #[arg(long)]
         abrir: bool,
     },
@@ -45,9 +47,19 @@ enum Cmd {
     Comparar {
         antes: PathBuf,
         despues: Option<PathBuf>,
-        #[arg(short, long, value_name = "XXXX-XXXX-XXXX-XXXX")]
+        #[arg(
+            short,
+            long,
+            visible_alias = "code",
+            value_name = "XXXX-XXXX-XXXX-XXXX"
+        )]
         codigo: Option<String>,
-        #[arg(long, value_name = "XXXX-XXXX-XXXX-XXXX", requires = "despues")]
+        #[arg(
+            long,
+            visible_alias = "after-code",
+            value_name = "XXXX-XXXX-XXXX-XXXX",
+            requires = "despues"
+        )]
         codigo_despues: Option<String>,
         #[arg(short, long, value_name = "DIR")]
         salida: Option<PathBuf>,
@@ -57,8 +69,15 @@ enum Cmd {
     #[command(visible_alias = "verify")]
     Verificar {
         archivo: PathBuf,
-        #[arg(short, long, value_name = "XXXX-XXXX-XXXX-XXXX")]
+        #[arg(
+            short,
+            long,
+            visible_alias = "code",
+            value_name = "XXXX-XXXX-XXXX-XXXX"
+        )]
         codigo: Option<String>,
+        #[arg(long, visible_alias = "after-code", value_name = "XXXX-XXXX-XXXX-XXXX")]
+        codigo_despues: Option<String>,
     },
     #[command(visible_alias = "about")]
     Info,
@@ -82,15 +101,19 @@ enum VigilarCmd {
     Desinstalar,
 }
 
+/// Valor de un token que significa "pídemelo": así no queda en el historial de
+/// la terminal, en la lista de procesos ni en el registro de sudo.
+const ASK: &str = "-";
+
 #[derive(Args)]
 struct InstallArgs {
     #[arg(long, value_name = "TEMA|URL", num_args = 0..=1, default_missing_value = "auto")]
     ntfy: Option<String>,
     #[arg(long, value_name = "EMAIL", requires = "ntfy")]
     correo: Option<String>,
-    #[arg(long, value_name = "TOKEN", requires = "ntfy")]
+    #[arg(long, value_name = "TOKEN", requires = "ntfy", num_args = 0..=1, default_missing_value = ASK)]
     ntfy_token: Option<String>,
-    #[arg(long, value_name = "TOKEN", requires = "telegram_chat")]
+    #[arg(long, value_name = "TOKEN", requires = "telegram_chat", num_args = 0..=1, default_missing_value = ASK)]
     telegram_token: Option<String>,
     #[arg(long, value_name = "CHAT", requires = "telegram_token")]
     telegram_chat: Option<String>,
@@ -146,6 +169,13 @@ fn localized_command() -> clap::Command {
                 "Faz a varredura do computador e salva o registro «antes»"
             ))
             .mut_arg("salida", |a| a.help(out_help))
+            .mut_arg("respaldo", |a| {
+                a.help(t!(
+                    "Copia también el reporte .html a esta carpeta (por ejemplo, una memoria USB)",
+                    "Also copy the .html report to this folder (for example, a USB stick)",
+                    "Copia também o relatório .html para esta pasta (por exemplo, um pendrive)"
+                ))
+            })
             .mut_arg("abrir", |a| a.help(open_help))
         })
         .mut_subcommand("comparar", |s| {
@@ -193,6 +223,13 @@ fn localized_command() -> clap::Command {
                 ))
             })
             .mut_arg("codigo", |a| a.help(code_help))
+            .mut_arg("codigo_despues", |a| {
+                a.help(t!(
+                    "Código del registro «después»: el que mostró la comparación al hacerla (solo para reportes de comparación)",
+                    "Code of the «after» record: the one shown when the comparison was made (only for comparison reports)",
+                    "Código do registro «depois»: o que a comparação mostrou ao ser feita (só para relatórios de comparação)"
+                ))
+            })
         })
         .mut_subcommand("info", |s| {
             s.about(t!(
@@ -229,16 +266,16 @@ fn localized_command() -> clap::Command {
                 })
                 .mut_arg("ntfy_token", |a| {
                     a.help(t!(
-                        "Token de acceso para un servidor ntfy privado",
-                        "Access token for a private ntfy server",
-                        "Token de acesso para um servidor ntfy privado"
+                        "Token de acceso para un servidor ntfy privado; sin valor lo pide sin mostrarlo (o lo lee de la entrada estándar)",
+                        "Access token for a private ntfy server; without a value it asks for it without showing it (or reads it from standard input)",
+                        "Token de acesso para um servidor ntfy privado; sem valor, pede sem mostrá-lo (ou lê da entrada padrão)"
                     ))
                 })
                 .mut_arg("telegram_token", |a| {
                     a.help(t!(
-                        "Token del bot de Telegram (de @BotFather)",
-                        "Telegram bot token (from @BotFather)",
-                        "Token do bot do Telegram (do @BotFather)"
+                        "Token del bot de Telegram (de @BotFather); sin valor lo pide sin mostrarlo (o lo lee de la entrada estándar)",
+                        "Telegram bot token (from @BotFather); without a value it asks for it without showing it (or reads it from standard input)",
+                        "Token do bot do Telegram (do @BotFather); sem valor, pede sem mostrá-lo (ou lê da entrada padrão)"
                     ))
                 })
                 .mut_arg("telegram_chat", |a| {
@@ -458,7 +495,11 @@ fn main() -> ExitCode {
             interactive();
             Ok(ExitCode::SUCCESS)
         }
-        Some(Cmd::Escanear { salida, abrir }) => cmd_scan(salida, abrir),
+        Some(Cmd::Escanear {
+            salida,
+            respaldo,
+            abrir,
+        }) => cmd_scan(salida, respaldo.as_deref(), abrir),
         Some(Cmd::Comparar {
             antes,
             despues,
@@ -474,7 +515,11 @@ fn main() -> ExitCode {
             salida,
             abrir,
         ),
-        Some(Cmd::Verificar { archivo, codigo }) => cmd_verify(&archivo, codigo.as_deref()),
+        Some(Cmd::Verificar {
+            archivo,
+            codigo,
+            codigo_despues,
+        }) => cmd_verify(&archivo, codigo.as_deref(), codigo_despues.as_deref()),
         Some(Cmd::Info) => {
             cmd_info();
             Ok(ExitCode::SUCCESS)
@@ -657,13 +702,127 @@ fn print_scan_result(r: &Scan) {
     );
 }
 
-fn cmd_scan(out: Option<PathBuf>, open: bool) -> Result<ExitCode> {
+fn cmd_scan(out: Option<PathBuf>, backup_dir: Option<&Path>, open: bool) -> Result<ExitCode> {
     let r = scan_and_save(&out.unwrap_or_else(default_out_dir), "escaneo")?;
     print_scan_result(&r);
     if open {
         open_file(&r.html);
     }
+    if let Some(dir) = backup_dir {
+        save_backup(&r.html, dir)?;
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Copia el reporte y dice dónde quedó.
+fn save_backup(report: &Path, dir: &Path) -> Result<()> {
+    let copy = util::show_path(&backup::copy(report, dir)?);
+    println!(
+        "{} {}",
+        term::green("[OK]"),
+        tf!(
+            "Respaldo guardado: {copy}",
+            "Backup saved: {copy}",
+            "Backup salvo: {copy}"
+        )
+    );
+    println!("{}", backup::advice());
+    Ok(())
+}
+
+/// Ofrece guardar el reporte fuera del equipo justo después de escanear, que es
+/// cuando el usuario lo tiene presente.
+fn backup_menu(report: &Path) {
+    println!(
+        "\n{}\n{}",
+        term::bold(t!(
+            "RESPALDA EL REPORTE FUERA DE ESTE EQUIPO",
+            "BACK UP THE REPORT OUTSIDE THIS COMPUTER",
+            "FAÇA BACKUP DO RELATÓRIO FORA DESTE COMPUTADOR"
+        )),
+        t!(
+            "Con ese archivo .html y la foto del código podrás comparar al recogerlo.",
+            "With that .html file and the photo of the code you can compare when you pick it up.",
+            "Com esse arquivo .html e a foto do código você poderá comparar ao buscá-lo."
+        )
+    );
+    loop {
+        let drives = backup::drives();
+        if let Some(d) = drives.iter().find(|d| backup::is_on(report, d)) {
+            let d = util::show_path(&d.path);
+            println!(
+                "{} {}\n{}",
+                term::green("[OK]"),
+                tf!(
+                    "Ya está guardado en la unidad {d}.",
+                    "It is already saved on the drive {d}.",
+                    "Já está salvo na unidade {d}."
+                ),
+                backup::advice()
+            );
+            return;
+        }
+        for (i, d) in drives.iter().enumerate() {
+            let (n, path) = (i + 1, util::show_path(&d.path));
+            let name = if d.label.is_empty() { &path } else { &d.label };
+            println!(
+                "  {}",
+                tf!(
+                    "{n}) Copiar a la unidad «{name}» ({path})",
+                    "{n}) Copy to the drive «{name}» ({path})",
+                    "{n}) Copiar para a unidade «{name}» ({path})"
+                )
+            );
+        }
+        if drives.is_empty() {
+            println!(
+                "  {}",
+                t!(
+                    "1) Buscar de nuevo (conecta antes una memoria USB)",
+                    "1) Search again (plug in a USB stick first)",
+                    "1) Procurar de novo (conecte antes um pendrive)"
+                )
+            );
+        }
+        let mail = drives.len().max(1) + 1;
+        println!(
+            "  {}\n  {}",
+            tf!(
+                "{mail}) Abrir la carpeta, para adjuntarlo a un correo",
+                "{mail}) Open the folder, to attach it to an email",
+                "{mail}) Abrir a pasta, para anexá-lo a um e-mail"
+            ),
+            t!("0) Ahora no", "0) Not now", "0) Agora não")
+        );
+        let choice = ask(t!(
+            "\nElige una opción: ",
+            "\nChoose an option: ",
+            "\nEscolha uma opção: "
+        ));
+        match choice.as_deref().map(str::parse::<usize>) {
+            Some(Ok(n)) if (1..=drives.len()).contains(&n) => {
+                match save_backup(report, &drives[n - 1].path) {
+                    Ok(()) => return,
+                    Err(e) => print_error(&e), // se puede elegir otra unidad
+                }
+            }
+            Some(Ok(1)) => {}
+            Some(Ok(n)) if n == mail => {
+                open_file(report.parent().unwrap_or(Path::new(".")));
+                let name = file_name(report);
+                println!(
+                    "{}",
+                    tf!(
+                        "Adjunta este archivo a un correo para ti: {name}",
+                        "Attach this file to an email to yourself: {name}",
+                        "Anexe este arquivo a um e-mail para você: {name}"
+                    )
+                );
+                return;
+            }
+            _ => return,
+        }
+    }
 }
 
 // ---------- comparar y verificar ----------
@@ -784,10 +943,11 @@ fn cmd_compare(
 }
 
 /// Verifica un registro .json o un reporte .html. Devuelve "auténtico" solo
-/// si todo cuadra: el reporte no fue editado y el registro coincide con el
-/// código del usuario.
-fn cmd_verify(path: &Path, code: Option<&str>) -> Result<ExitCode> {
+/// si todo cuadra: el reporte no fue editado y cada registro que contiene
+/// coincide con un código del usuario, también el "después" en vivo.
+fn cmd_verify(path: &Path, code: Option<&str>, after_code: Option<&str>) -> Result<ExitCode> {
     let code = validate_code_arg(code)?;
+    let after_code = validate_code_arg(after_code)?;
     let data = util::read_limited(path).map_err(|e| {
         let shown = util::show_path(path);
         let e = util::describe_io(&e);
@@ -802,25 +962,39 @@ fn cmd_verify(path: &Path, code: Option<&str>) -> Result<ExitCode> {
     let warn = |s: &str| println!("{} {s}", term::yellow("[!] "));
     let mut authentic = true;
 
-    let loaded_check = |l: &snapshot::Loaded, authentic: &mut bool| {
-        let c = snapshot::check(l, code.as_deref());
+    // Un registro sin verificar o alterado nunca da un resultado "auténtico".
+    let show_check = |c: &snapshot::Integrity, label: &str, authentic: &mut bool| {
+        let text = format!("{label}{}", c.text);
         if c.verified {
-            ok(&c.text);
+            ok(&text);
         } else {
             *authentic = false;
             if c.severity == Severity::Critical {
-                bad(&c.text)
+                bad(&text)
             } else {
-                warn(&c.text)
+                warn(&text)
             }
         }
     };
+    let only_comparisons = || {
+        anyhow::anyhow!(t!(
+            "--codigo-despues solo sirve para reportes de comparación; para este archivo usa --codigo",
+            "--after-code only works with comparison reports; use --code for this file",
+            "--codigo-despues só serve para relatórios de comparação; para este arquivo use --codigo"
+        ))
+    };
 
     if !snapshot::is_html(&data) {
+        if after_code.is_some() {
+            return Err(only_comparisons());
+        }
         let l = snapshot::parse(&data)?;
-        loaded_check(&l, &mut authentic);
+        show_check(&snapshot::check(&l, code.as_deref()), "", &mut authentic);
     } else {
-        let v = html::verify(&data, code.as_deref())?;
+        let v = html::verify(&data, code.as_deref(), after_code.as_deref())?;
+        if after_code.is_some() && matches!(v.content, html::Content::Scan(_)) {
+            return Err(only_comparisons());
+        }
         match v.untouched {
             Some(true) => ok(t!(
                 "El reporte no fue editado: es exactamente el que genera Hardware Guard con los datos que contiene.",
@@ -846,31 +1020,29 @@ fn cmd_verify(path: &Path, code: Option<&str>) -> Result<ExitCode> {
             }
         }
         match v.content {
-            html::Content::Scan(l) => loaded_check(&l, &mut authentic),
-            html::Content::Comparison {
-                eval,
-                live,
-                generated,
-            } => {
+            html::Content::Scan(l) => {
+                show_check(&snapshot::check(&l, code.as_deref()), "", &mut authentic)
+            }
+            html::Content::Comparison { eval, generated } => {
                 let label = t!("Registro «antes»", "«Before» record", "Registro «antes»");
-                if eval.before_check.verified {
-                    ok(&format!("{label}: {}", eval.before_check.text));
-                } else {
-                    authentic = false;
-                    bad(&format!("{label}: {}", eval.before_check.text));
-                }
+                show_check(&eval.before_check, &format!("{label}: "), &mut authentic);
+                let label = t!("Registro «después»", "«After» record", "Registro «depois»");
+                let label = format!("{label}: ");
                 let (code_after, when) = (&eval.after.code, term::local(&generated));
-                if live {
+                if let Some(c) = &eval.after_check {
+                    show_check(c, &label, &mut authentic);
+                } else if after_code.is_some() {
+                    // Escaneo en vivo del que el usuario sí anotó el código.
+                    let c = snapshot::check(&eval.after, after_code.as_deref());
+                    show_check(&c, &label, &mut authentic);
+                } else {
+                    // "En vivo" lo dice el propio reporte, y quien lo fabrica
+                    // también puede escribirlo: sin código no se confirma nada.
+                    authentic = false;
                     warn(&tf!(
-                        "Registro «después»: escaneo en vivo del {when} (código {code_after}). Solo prueba algo si hiciste tú esa comparación al recoger el equipo.",
-                        "«After» record: live scan from {when} (code {code_after}). It only proves something if you made that comparison yourself when picking up the computer.",
-                        "Registro «depois»: varredura ao vivo de {when} (código {code_after}). Só prova algo se foi você quem fez essa comparação ao buscar o computador."
-                    ));
-                } else if let Some(c) = &eval.after_check {
-                    warn(&format!(
-                        "{}: {}",
-                        t!("Registro «después»", "«After» record", "Registro «depois»"),
-                        c.text
+                        "Registro «después»: SIN CONFIRMAR. El reporte dice que fue un escaneo en vivo del {when} (código {code_after}), pero eso solo lo sabes tú. Si hiciste la comparación, usa --codigo-despues con el código que anotaste entonces.",
+                        "«After» record: NOT CONFIRMED. The report says it was a live scan from {when} (code {code_after}), but only you know that. If you made the comparison, use --after-code with the code you wrote down then.",
+                        "Registro «depois»: SEM CONFIRMAÇÃO. O relatório diz que foi uma varredura ao vivo de {when} (código {code_after}), mas só você sabe disso. Se você fez a comparação, use --codigo-despues com o código que anotou na hora."
                     ));
                 }
                 let r = &eval.report;
@@ -937,7 +1109,73 @@ fn cmd_info() {
 
 // ---------- vigilancia ----------
 
+/// Token indicado en una opción. Si el valor es `-` (o se omitió), lo pide sin
+/// mostrarlo o, con la entrada redirigida, lee una línea. Escrito en el propio
+/// comando también se acepta, pero se avisa de dónde queda a la vista.
+fn token_from_arg(arg: Option<String>, flag: &str, question: &str) -> Result<Option<String>> {
+    match arg {
+        None => Ok(None),
+        Some(v) if v == ASK => {
+            // Primero los permisos: no tiene caso pedir un secreto para nada.
+            watch::require_admin()?;
+            Ok(Some(ask_secret(question).unwrap_or_default()))
+        }
+        Some(v) => {
+            eprintln!(
+                "{}",
+                term::yellow(&tf!(
+                    "Aviso: un token escrito en el comando queda en el historial de la terminal y en el registro de sudo. Mejor usa {flag} sin valor: el programa lo pide sin mostrarlo.",
+                    "Warning: a token typed in the command stays in the terminal history and in sudo's log. Better use {flag} without a value: the program asks for it without showing it.",
+                    "Aviso: um token escrito no comando fica no histórico do terminal e no registro do sudo. Melhor usar {flag} sem valor: o programa pede sem mostrá-lo."
+                ))
+            );
+            Ok(Some(v))
+        }
+    }
+}
+
+/// Pide un secreto sin mostrarlo en pantalla. Si la entrada no es una terminal
+/// (`... < token.txt`), lee una línea, para poder usarlo en scripts.
+fn ask_secret(q: &str) -> Option<String> {
+    if !io::stdin().is_terminal() {
+        return read_secret_line(&mut io::stdin().lock());
+    }
+    let s = rpassword::prompt_password(q).ok()?;
+    Some(s.trim().to_string())
+}
+
+fn read_secret_line(r: &mut impl BufRead) -> Option<String> {
+    let mut s = String::new();
+    // Ningún token es tan largo: evita leer sin fin un archivo equivocado.
+    match r.take(4096).read_line(&mut s) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(s.trim().to_string()),
+    }
+}
+
+fn ntfy_token_question() -> &'static str {
+    t!(
+        "Token de ntfy (no se muestra al escribirlo): ",
+        "ntfy token (not shown as you type): ",
+        "Token do ntfy (não aparece ao digitar): "
+    )
+}
+
+fn telegram_token_question() -> &'static str {
+    t!(
+        "Token del bot (no se muestra al escribirlo): ",
+        "Bot token (not shown as you type): ",
+        "Token do bot (não aparece ao digitar): "
+    )
+}
+
 fn channels_from_args(a: InstallArgs) -> Result<watch::Channels> {
+    let ntfy_token = token_from_arg(a.ntfy_token, "--ntfy-token", ntfy_token_question())?;
+    let telegram_token = token_from_arg(
+        a.telegram_token,
+        "--telegram-token",
+        telegram_token_question(),
+    )?;
     let ntfy = match a.ntfy.as_deref() {
         Some(arg) => {
             let (servidor, tema) = wcfg::parse_ntfy(arg)?;
@@ -945,8 +1183,7 @@ fn channels_from_args(a: InstallArgs) -> Result<watch::Channels> {
                 servidor,
                 tema,
                 correo: a.correo.as_deref().map(wcfg::validate_email).transpose()?,
-                token: a
-                    .ntfy_token
+                token: ntfy_token
                     .as_deref()
                     .map(wcfg::validate_ntfy_token)
                     .transpose()?,
@@ -954,7 +1191,7 @@ fn channels_from_args(a: InstallArgs) -> Result<watch::Channels> {
         }
         None => None,
     };
-    let telegram = match (a.telegram_token, a.telegram_chat) {
+    let telegram = match (telegram_token, a.telegram_chat) {
         (Some(tk), Some(c)) => Some(wcfg::Telegram {
             token: wcfg::validate_telegram_token(&tk)?,
             chat: wcfg::validate_telegram_chat(&c)?,
@@ -1396,7 +1633,7 @@ fn watch_menu() -> Result<()> {
                 )
             );
             let token = wcfg::validate_telegram_token(
-                &ask(t!("Token del bot: ", "Bot token: ", "Token do bot: ")).unwrap_or_default(),
+                &ask_secret(telegram_token_question()).unwrap_or_default(),
             )?;
             println!(
                 "{}",
@@ -1598,6 +1835,7 @@ fn menu_action(choice: &str, out_dir: &Path, elevated: bool) -> Result<()> {
             let r = scan_and_save(out_dir, "escaneo")?;
             print_scan_result(&r);
             open_file(&r.html);
+            backup_menu(&r.html);
         }
         "2" => {
             let Some(path) = choose_file(
@@ -1644,6 +1882,7 @@ fn menu_action(choice: &str, out_dir: &Path, elevated: bool) -> Result<()> {
             let _ = cmd_verify(
                 &path,
                 Some(&code).filter(|c| !c.is_empty()).map(String::as_str),
+                None,
             )?;
         }
         "4" => watch_menu()?,
@@ -1776,6 +2015,36 @@ mod tests {
         for l in i18n::ALL {
             i18n::with(l, || localized_command().debug_assert());
         }
+    }
+
+    #[test]
+    fn secret_is_read_from_one_line() {
+        let read = |s: &str| read_secret_line(&mut s.as_bytes());
+        assert_eq!(read("tk_abc123\r\notra\n").as_deref(), Some("tk_abc123"));
+        assert_eq!(read("tk_abc123").as_deref(), Some("tk_abc123"));
+        assert_eq!(read(""), None);
+        assert_eq!(read(&"a".repeat(1_000_000)).unwrap().len(), 4096);
+    }
+
+    #[test]
+    fn token_option_can_omit_its_value() {
+        let parse = |args: &[&str]| {
+            let all = ["hardware-guard", "vigilar", "instalar"].iter().chain(args);
+            match Cli::try_parse_from(all).unwrap().cmd {
+                Some(Cmd::Vigilar(VigilarCmd::Instalar(a))) => a,
+                _ => panic!(),
+            }
+        };
+        for form in [
+            &["--telegram-token", "--telegram-chat", "123"][..],
+            &["--telegram-token", "-", "--telegram-chat", "123"],
+        ] {
+            let a = parse(form);
+            assert_eq!(a.telegram_token.as_deref(), Some(ASK));
+            assert_eq!(a.telegram_chat.as_deref(), Some("123"));
+        }
+        let a = parse(&["--ntfy", "--ntfy-token"]);
+        assert_eq!(a.ntfy_token.as_deref(), Some(ASK));
     }
 
     #[test]

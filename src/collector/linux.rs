@@ -5,10 +5,11 @@
 //! el escaneo lo indica en sus avisos y en `no_leidos`.
 
 use super::{edid, field, has_program, human_bytes, items, number, run, run_any};
+use crate::backup::Drive;
 use crate::model::{
     Component, Kind, Snapshot, COUNTER_BATTERY_CYCLES, COUNTER_POWER_CYCLES, COUNTER_POWER_ON_HOURS,
 };
-use crate::t;
+use crate::{t, tf};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -331,6 +332,45 @@ fn disks(s: &mut Snapshot) {
     }
 }
 
+/// Memorias USB y tarjetas SD montadas.
+pub fn removable_drives() -> Vec<Drive> {
+    let columns = "NAME,TRAN,RM,HOTPLUG,LABEL,MOUNTPOINT";
+    run("lsblk", &["-J", "-o", columns])
+        .and_then(|out| serde_json::from_str::<Value>(&out).ok())
+        .map(|v| mounted_removable(&v))
+        .unwrap_or_default()
+}
+
+/// Particiones montadas de los discos extraíbles según lsblk. Solo cuentan las
+/// carpetas donde el escritorio monta unidades: así no se ofrece el sistema de
+/// una USB "live" desde la que se arrancó.
+fn mounted_removable(lsblk: &Value) -> Vec<Drive> {
+    let yes = |d: &Value, k: &str| matches!(field(d, k).as_str(), "true" | "1");
+    let mut found = Vec::new();
+    for disk in items(lsblk.get("blockdevices")) {
+        if field(disk, "tran") != "usb" && !yes(disk, "rm") && !yes(disk, "hotplug") {
+            continue;
+        }
+        // Puede estar montado el disco mismo (sin particiones), una partición o,
+        // si está cifrada con LUKS, lo que hay dentro de ella.
+        let mut pending = vec![disk];
+        while let Some(part) = pending.pop() {
+            pending.extend(items(part.get("children")).into_iter().rev());
+            let path = field(part, "mountpoint");
+            if ["/media/", "/run/media/", "/mnt/"]
+                .iter()
+                .any(|p| path.starts_with(p))
+            {
+                found.push(Drive {
+                    path: path.into(),
+                    label: crate::util::clean_text(&field(part, "label")),
+                });
+            }
+        }
+    }
+    found
+}
+
 /// Tarjeta SD en un lector integrado. lsblk no siempre la marca como
 /// extraíble: para el kernel, lo que se quita es el dispositivo entero y no el
 /// medio. El tipo distingue una SD ("SD", "SDcombo") de una memoria eMMC
@@ -340,24 +380,28 @@ fn is_sd_card(sys_block: &Path, name: &str) -> bool {
 }
 
 fn read_smart(s: &mut Snapshot, dev: &str, c: &mut Component) {
-    let Some(out) = run_any("smartctl", &["-j", "-i", "-A", dev]) else {
-        return;
-    };
-    let Ok(r) = serde_json::from_str::<Value>(&out) else {
-        return;
-    };
+    let r = run_any("smartctl", &["-j", "-i", "-A", dev])
+        .and_then(|out| serde_json::from_str::<Value>(&out).ok())
+        .unwrap_or_default();
     let hours = r.get("power_on_time").and_then(|p| number(p, "hours"));
     let cycles = number(&r, "power_cycle_count");
     let serial = field(&r, "serial_number");
-    if hours.is_none() && cycles.is_none() && serial.is_empty() {
+    if hours.is_none() && cycles.is_none() {
         if !s.elevated {
             s.warn(t!(
                 "Las horas de uso de los discos (SMART) requieren sudo.",
                 "Disk usage hours (SMART) require sudo.",
                 "As horas de uso dos discos (SMART) exigem sudo."
             ));
+        } else if expects_smart(dev, &s.virtual_machine) {
+            // Con permisos y aun así sin datos: sin esos contadores, un disco
+            // con el número de serie copiado pasaría inadvertido.
+            s.warn(tf!(
+                "No se pudieron leer las horas de uso del disco {dev} aunque hay permisos de administrador: sin ellas es más difícil notar un disco falsificado. Para ver la causa: sudo smartctl -a {dev}",
+                "The usage hours of disk {dev} could not be read despite having administrator rights: without them a forged disk is harder to notice. To see why: sudo smartctl -a {dev}",
+                "Não foi possível ler as horas de uso do disco {dev} mesmo com permissões de administrador: sem elas é mais difícil notar um disco falsificado. Para ver a causa: sudo smartctl -a {dev}"
+            ));
         }
-        return;
     }
     *c = std::mem::replace(c, Component::new(Kind::Disco, ""))
         .counter(COUNTER_POWER_ON_HOURS, hours)
@@ -368,6 +412,12 @@ fn read_smart(s: &mut Snapshot, dev: &str, c: &mut Component) {
     if c.model.is_empty() {
         c.model = field(&r, "model_name");
     }
+}
+
+/// El disco debería informar SMART: las memorias eMMC no lo tienen y los
+/// discos de una máquina virtual tampoco, así que ahí no falta nada.
+fn expects_smart(dev: &str, virtual_machine: &str) -> bool {
+    virtual_machine.is_empty() && !dev.starts_with("/dev/mmcblk")
 }
 
 /// Textos entre comillas de una línea de `lspci -mm`.
@@ -431,6 +481,22 @@ fn gpus(s: &mut Snapshot) {
     }
 }
 
+/// La dirección es inventada por el sistema (privacidad del Wi-Fi) y no la de
+/// fábrica. `assign_type` es lo que dice el kernel: 0 = de fábrica, 1 = al
+/// azar, 3 = puesta por un programa. Fuera de los dos primeros casos decide el
+/// bit "administrada localmente", que las direcciones al azar llevan siempre.
+fn is_random_mac(mac: &str, assign_type: &str) -> bool {
+    match assign_type {
+        "0" => false,
+        "1" => true,
+        _ => mac
+            .split(':')
+            .next()
+            .and_then(|b| u8::from_str_radix(b, 16).ok())
+            .is_some_and(|b| b & 0b10 != 0),
+    }
+}
+
 fn nics(s: &mut Snapshot) {
     // La MAC permanente no cambia aunque el sistema use direcciones aleatorias.
     let mut perm = BTreeMap::new();
@@ -453,7 +519,18 @@ fn nics(s: &mut Snapshot) {
             .to_string();
         let mut mac = perm.get(&name).cloned().unwrap_or_default();
         if mac.is_empty() {
+            // `ip` solo informa la permanente cuando es distinta de la actual
+            // (las versiones antiguas, nunca).
             mac = read(dir.join("address"));
+            if is_random_mac(&mac, &read(dir.join("addr_assign_type"))) {
+                // Guardarla daría un "cambio" falso en el siguiente escaneo.
+                mac.clear();
+                s.warn(tf!(
+                    "El adaptador {name} usa una dirección MAC aleatoria y no se pudo leer la de fábrica: no se registra. Desactiva la MAC aleatoria de esa red y repite el escaneo para identificar el adaptador.",
+                    "Adapter {name} uses a random MAC address and its factory one could not be read, so it is not recorded. Turn off the random MAC for that network and scan again to identify the adapter.",
+                    "O adaptador {name} usa um endereço MAC aleatório e não foi possível ler o de fábrica: ele não é registrado. Desative o MAC aleatório dessa rede e repita a varredura para identificar o adaptador."
+                ));
+            }
         }
         let mut c = Component::new(Kind::Red, name).serial(mac.to_uppercase());
         if let Ok(target) = fs::read_link(dev.join("driver")) {
@@ -609,6 +686,60 @@ mod tests {
         let found = ["mmcblk0", "mmcblk1", "mmcblk2", "sda"].map(|n| is_sd_card(&sys, n));
         fs::remove_dir_all(&sys).unwrap();
         assert_eq!(found, [false, true, false, false]);
+    }
+
+    #[test]
+    fn only_mounted_removable_drives_are_offered() {
+        let v = serde_json::json!({"blockdevices": [
+            {"name": "nvme0n1", "tran": "nvme", "rm": false, "hotplug": false, "children": [
+                {"name": "nvme0n1p2", "label": null, "mountpoint": "/"},
+                {"name": "nvme0n1p3", "label": "datos", "mountpoint": "/mnt/datos"}]},
+            {"name": "sda", "tran": "usb", "rm": true, "hotplug": true, "children": [
+                {"name": "sda1", "label": "MI USB", "mountpoint": "/media/ana/MI USB"},
+                {"name": "sda2", "label": null, "mountpoint": null}]},
+            {"name": "sdb", "tran": "usb", "rm": "1", "hotplug": "1", "label": "LIVE",
+             "mountpoint": "/cdrom"},
+            {"name": "sdc", "tran": "usb", "rm": "1", "hotplug": "1", "label": "",
+             "mountpoint": "/run/media/ana/ABCD"},
+            {"name": "sdd", "tran": "usb", "rm": true, "hotplug": true, "children": [
+                {"name": "sdd1", "label": null, "mountpoint": null, "children": [
+                    {"name": "luks-1", "label": "CIFRADA",
+                     "mountpoint": "/media/ana/CIFRADA"}]}]}
+        ]});
+        let found = mounted_removable(&v);
+        let paths: Vec<_> = found.iter().map(|d| d.path.to_str().unwrap()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/media/ana/MI USB",
+                "/run/media/ana/ABCD",
+                "/media/ana/CIFRADA"
+            ]
+        );
+        assert_eq!(found[0].label, "MI USB");
+    }
+
+    #[test]
+    fn random_macs_are_recognized() {
+        // De fábrica, con o sin dato del kernel.
+        assert!(!is_random_mac("74:12:b3:01:02:03", "0"));
+        assert!(!is_random_mac("74:12:b3:01:02:03", ""));
+        // NetworkManager vuelve a poner la de fábrica: tipo 3, pero es la real.
+        assert!(!is_random_mac("74:12:b3:01:02:03", "3"));
+        assert!(is_random_mac("da:a1:19:00:11:22", "3"));
+        assert!(is_random_mac("da:a1:19:00:11:22", ""));
+        assert!(is_random_mac("74:12:b3:01:02:03", "1"));
+        // Algunos adaptadores traen de fábrica una con ese bit.
+        assert!(!is_random_mac("02:00:00:12:34:56", "0"));
+        assert!(!is_random_mac("", ""));
+    }
+
+    #[test]
+    fn smart_is_not_expected_everywhere() {
+        assert!(expects_smart("/dev/nvme0n1", ""));
+        assert!(expects_smart("/dev/sda", ""));
+        assert!(!expects_smart("/dev/mmcblk0", ""));
+        assert!(!expects_smart("/dev/sda", "QEMU"));
     }
 
     #[test]

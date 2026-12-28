@@ -1,6 +1,29 @@
 # Cambios
 
-## 0.3.4 — sin publicar
+## 0.3.5 — 2026-12-28
+
+- `verificar` comprueba también el registro «después» de una comparación, con la opción nueva
+  `--codigo-despues`. Antes daba por bueno lo que decía el propio reporte (el código que traía o
+  que el escaneo fue en vivo) y terminaba en 0. **Cambia el código de salida:** en un reporte de
+  comparación, sin `--codigo-despues` o si no coincide, ahora termina en 3.
+- Respaldo: después de escanear, el menú ofrece copiar el reporte a una memoria USB o abrir su
+  carpeta para adjuntarlo a un correo. En la línea de comandos: `escanear --respaldo <carpeta>`.
+- Vigilancia: una revisión automática ya no puede coincidir con `aceptar`, reinstalar o
+  desinstalar. Si coincidían, podía perderse un aviso o llegar uno falso de «registro base
+  modificado».
+- Vigilancia: los archivos se guardan de forma más segura ante un corte de luz, y si el estado
+  está dañado se dice en el registro del sistema en lugar de ignorarlo.
+- Los tokens de Telegram y ntfy se pueden escribir sin que se vean ni queden en el historial:
+  usa `--telegram-token` o `--ntfy-token` sin valor. También se leen de la entrada estándar.
+- Vigilancia: `ejecutar`, `aceptar` y `probar` dicen claramente si no está instalada.
+- En inglés: `--code`, `--after-code` y `--backup` equivalen a `--codigo`, `--codigo-despues` y
+  `--respaldo`.
+- Pantallas que solo informan el año del modelo ya no muestran «semana 255».
+- Linux: aviso si no se pueden leer las horas de uso de un disco a pesar de tener permisos.
+- Linux: una dirección MAC aleatoria ya no se registra como si fuera la de fábrica.
+- Para compilar hace falta Rust 1.89 o superior (las dependencias ya pedían más de 1.80).
+
+## 0.3.4 — incluida en la 0.3.5
 
 - Batería: que la misma batería informe otra capacidad de diseño (hasta un 10 %) ya no sale
   como cambio si el resto de sus datos coincide y los ciclos no bajaron. Caso real: 34.5 y

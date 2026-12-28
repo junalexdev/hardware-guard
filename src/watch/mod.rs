@@ -31,7 +31,7 @@ use crate::model::Snapshot;
 use crate::report::terminal::local;
 use crate::{collector, snapshot, t, tf};
 use anyhow::{bail, Context, Result};
-use config::{Config, Ntfy, OldChannelAlert, Paths, State, Telegram};
+use config::{Config, Lock, Ntfy, OldChannelAlert, Paths, State, Telegram};
 use notify::Message;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
@@ -69,6 +69,18 @@ pub fn require_admin() -> Result<()> {
             "el modo vigilancia necesita permisos de administrador: ejecuta con sudo",
             "watch mode needs administrator rights: run with sudo",
             "o modo vigilância precisa de permissões de administrador: execute com sudo"
+        ));
+    }
+    Ok(())
+}
+
+/// Falla con un mensaje claro si la vigilancia no está instalada.
+fn require_installed(p: &Paths) -> Result<()> {
+    if !p.config().exists() {
+        bail!(t!(
+            "la vigilancia no está instalada en este equipo; para activarla: hardware-guard vigilar instalar --ntfy",
+            "watch mode is not installed on this computer; to enable it: hardware-guard watch install --ntfy",
+            "a vigilância não está instalada neste computador; para ativá-la: hardware-guard vigilar instalar --ntfy"
         ));
     }
     Ok(())
@@ -237,8 +249,12 @@ pub fn build_message(
 pub fn run() -> Result<bool> {
     require_admin()?;
     let p = Paths::system();
+    require_installed(&p)?;
+    // El candado va antes de leer la configuración: así el código base y el
+    // registro base son de la misma operación.
+    let lock = config::lock(&p)?;
     let cfg = config::load_config(&p)?;
-    i18n::with(cfg.idioma, || run_with(&p, &cfg, BOOT_RETRY))
+    i18n::with(cfg.idioma, || run_with(&p, lock, &cfg, BOOT_RETRY))
 }
 
 /// Agrega un aviso a la lista de pendientes. Si está llena, descarta el más
@@ -258,6 +274,10 @@ fn queue(st: &mut State, m: Message) {
 /// uno del estado en cuanto se entrega. `max_wait` es la espera total. El
 /// estado se vuelve a leer en cada paso porque `aceptar` puede ejecutarse
 /// mientras una revisión espera la red. Devuelve si no quedó ninguno.
+///
+/// Quien la llama ya debe haber soltado el candado: aquí solo se toma para
+/// quitar cada aviso, nunca durante la espera. Si dos envíos coinciden, un
+/// aviso puede llegar dos veces: es preferible a que no llegue.
 fn deliver(p: &Paths, cfg: &Config, max_wait: Duration) -> Result<bool> {
     let start = Instant::now();
     let st = config::load_state(p);
@@ -320,6 +340,7 @@ fn deliver(p: &Paths, cfg: &Config, max_wait: Duration) -> Result<bool> {
             }
         };
         if done {
+            let _lock = config::lock(p)?;
             let mut st = config::load_state(p);
             match &old {
                 Some(a) => remove_first(&mut st.canal_anterior, a),
@@ -345,7 +366,7 @@ fn remove_first<T: PartialEq>(v: &mut Vec<T>, x: &T) {
     }
 }
 
-fn run_with(p: &Paths, cfg: &Config, max_wait: Duration) -> Result<bool> {
+fn run_with(p: &Paths, lock: Lock, cfg: &Config, max_wait: Duration) -> Result<bool> {
     let mut st = config::load_state(p);
 
     let mut integrity_problems = Vec::new();
@@ -391,7 +412,7 @@ fn run_with(p: &Paths, cfg: &Config, max_wait: Duration) -> Result<bool> {
     let heartbeat_due = cfg.latido_diario
         && st
             .ultimo_latido
-            .map_or(true, |t| now_t.signed_duration_since(t) >= HEARTBEAT_EVERY);
+            .is_none_or(|t| now_t.signed_duration_since(t) >= HEARTBEAT_EVERY);
     if (problems && changed) || back_to_normal || cfg.avisar_siempre || heartbeat_due {
         queue(&mut st, msg.clone());
         // Cualquier aviso demuestra que la vigilancia sigue activa: con un
@@ -409,6 +430,7 @@ fn run_with(p: &Paths, cfg: &Config, max_wait: Duration) -> Result<bool> {
         }
         return Err(e);
     }
+    drop(lock);
     deliver(p, cfg, max_wait)?;
     println!("{}", msg.titulo);
     Ok(problems)
@@ -497,9 +519,17 @@ pub fn install(ch: Channels) -> Result<String> {
             "Copiando o programa para {exe} ..."
         )
     );
+    // La configuración anterior se lee antes de proteger la carpeta, para no
+    // dar por buena una que no lo estaba. En la primera instalación todavía no
+    // hay carpeta donde poner el candado.
+    let early = config::lock_existing(&p)?;
     let previous = previous_install(&p);
     service::install_binary(&p)?;
     service::create_private_dir(&p)?;
+    let lock = match early {
+        Some(l) => l,
+        None => config::lock(&p)?,
+    };
 
     println!(
         "{}",
@@ -537,6 +567,7 @@ pub fn install(ch: Channels) -> Result<String> {
         config::save_state(&p, &State::default())?;
     }
     config::save_config(&p, &cfg)?;
+    drop(lock);
     if !deliver(&p, &cfg, Duration::ZERO)? {
         eprintln!(
             "{}",
@@ -606,11 +637,13 @@ pub fn install(ch: Channels) -> Result<String> {
 pub fn accept() -> Result<String> {
     require_admin()?;
     let p = Paths::system();
+    require_installed(&p)?;
+    let lock = config::lock(&p)?;
     let cfg = config::load_config(&p)?;
-    i18n::with(cfg.idioma, || accept_with(&p, cfg.clone()))
+    i18n::with(cfg.idioma, || accept_with(&p, lock, cfg.clone()))
 }
 
-fn accept_with(p: &Paths, mut cfg: Config) -> Result<String> {
+fn accept_with(p: &Paths, lock: Lock, mut cfg: Config) -> Result<String> {
     let old = snapshot::load(&p.base()).ok().map(|l| l.snapshot);
     let snap = collector::collect()?;
     let summary: Vec<String> = old
@@ -671,6 +704,7 @@ fn accept_with(p: &Paths, mut cfg: Config) -> Result<String> {
     };
     queue(&mut st, msg);
     config::save_state(p, &st)?;
+    drop(lock);
     deliver(p, &cfg, Duration::ZERO)?;
     Ok(code)
 }
@@ -679,6 +713,7 @@ fn accept_with(p: &Paths, mut cfg: Config) -> Result<String> {
 pub fn test() -> Result<()> {
     require_admin()?;
     let p = Paths::system();
+    require_installed(&p)?;
     let cfg = config::load_config(&p)?;
     i18n::with(cfg.idioma, || {
         let equipo = &cfg.equipo;
@@ -752,6 +787,9 @@ pub fn uninstall() -> Result<()> {
         });
     }
     service::uninstall(&p)?;
+    // Ya no empiezan revisiones nuevas: se espera a que acabe la que hubiera,
+    // para que no escriba en la carpeta mientras se borra.
+    drop(config::lock(&p).ok());
     if p.dir.exists() {
         std::fs::remove_dir_all(&p.dir).with_context(|| {
             let d = crate::util::show_path(&p.dir);
@@ -969,6 +1007,15 @@ mod tests {
     }
 
     #[test]
+    fn missing_install_is_explained() {
+        let (d, _) = installed("sin-instalar", OFFLINE);
+        require_installed(&d.0).unwrap();
+        std::fs::remove_file(d.0.config()).unwrap();
+        let e = require_installed(&d.0).unwrap_err();
+        assert!(e.to_string().contains("no está instalada"), "{e}");
+    }
+
+    #[test]
     fn config_is_valid() {
         cfg().validate().unwrap();
     }
@@ -1148,6 +1195,32 @@ mod tests {
         (Dir(p), c)
     }
 
+    /// Una revisión sin reintentos.
+    fn check(p: &Paths, c: &Config) -> Result<bool> {
+        run_with(p, config::lock(p).unwrap(), c, Duration::ZERO)
+    }
+
+    #[test]
+    fn alerts_are_sent_without_holding_the_lock() {
+        // El "servidor" toma el candado mientras recibe el aviso: si la revisión
+        // lo tuviera, `aceptar` quedaría bloqueado durante los reintentos.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let (d, c) = installed("sin-candado", &url);
+        let p = Paths {
+            dir: d.0.dir.clone(),
+            exe: d.0.exe.clone(),
+        };
+        let h = std::thread::spawn(move || {
+            let _conn = l.accept().unwrap();
+            let start = Instant::now();
+            drop(config::lock(&p).unwrap());
+            start.elapsed()
+        });
+        check(&d.0, &c).unwrap();
+        assert!(h.join().unwrap() < Duration::from_secs(2));
+    }
+
     #[test]
     fn growing_counters_do_not_repeat_the_alert() {
         use crate::model::COUNTER_POWER_ON_HOURS;
@@ -1178,7 +1251,7 @@ mod tests {
         let (d, mut c) = installed("latido", &url);
         c.latido_diario = true;
         for _ in 0..3 {
-            assert!(run_with(&d.0, &c, Duration::ZERO).unwrap());
+            assert!(check(&d.0, &c).unwrap());
         }
         assert_eq!(rx.try_iter().count(), 1);
         // Al día siguiente lo recuerda una vez.
@@ -1186,7 +1259,7 @@ mod tests {
         st.ultimo_latido = Some(chrono::Utc::now() - chrono::TimeDelta::hours(21));
         config::save_state(&d.0, &st).unwrap();
         for _ in 0..2 {
-            run_with(&d.0, &c, Duration::ZERO).unwrap();
+            check(&d.0, &c).unwrap();
         }
         assert_eq!(rx.try_iter().count(), 1);
     }
@@ -1203,7 +1276,7 @@ mod tests {
             let _conn = l.accept().unwrap(); // corta sin responder
             std::fs::read_to_string(state).unwrap()
         });
-        run_with(&d.0, &c, Duration::ZERO).unwrap();
+        check(&d.0, &c).unwrap();
         let during: State = serde_json::from_str(&h.join().unwrap()).unwrap();
         assert_eq!(during.pendientes.len(), 1);
         assert!(!during.huella_aviso.is_empty());
@@ -1240,8 +1313,8 @@ mod tests {
     #[test]
     fn accepting_offline_still_alerts_later() {
         let (d, mut c) = installed("aceptar", OFFLINE);
-        run_with(&d.0, &c, Duration::ZERO).unwrap(); // detecta el cambio, sin red
-        let code = accept_with(&d.0, c.clone()).unwrap();
+        check(&d.0, &c).unwrap(); // detecta el cambio, sin red
+        let code = accept_with(&d.0, config::lock(&d.0).unwrap(), c.clone()).unwrap();
         let titles: Vec<String> = config::load_state(&d.0)
             .pendientes
             .into_iter()
@@ -1254,7 +1327,7 @@ mod tests {
         let (url, rx) = ntfy_server();
         c.ntfy = channel(&url);
         c.codigo_base = code;
-        run_with(&d.0, &c, Duration::ZERO).unwrap();
+        check(&d.0, &c).unwrap();
         assert_eq!(rx.try_iter().take(2).collect::<Vec<_>>(), titles);
         assert!(config::load_state(&d.0).pendientes.is_empty());
     }

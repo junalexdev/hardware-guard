@@ -206,6 +206,11 @@ pub fn display_value(key: &str, value: &str) -> String {
             // "semana 10 de 2020"
             let parts: Vec<&str> = v.split_whitespace().collect();
             match parts.as_slice() {
+                // En el EDID, 255 = el año es el del modelo; 0 = sin semana.
+                ["semana", "255", "de", y] => {
+                    tf!("modelo de {y}", "{y} model", "modelo de {y}")
+                }
+                ["semana", "0", "de", y] => y.to_string(),
                 ["semana", w, "de", y] => {
                     tf!("semana {w} de {y}", "week {w} of {y}", "semana {w} de {y}")
                 }
@@ -269,6 +274,11 @@ mod tests {
                 display_value("fabricado", "semana 10 de 2020"),
                 "week 10 of 2020"
             );
+            assert_eq!(
+                display_value("fabricado", "semana 255 de 2020"),
+                "2020 model"
+            );
+            assert_eq!(display_value("fabricado", "semana 0 de 2020"), "2020");
             assert_eq!(display_value("tamaño", "8 GB"), "8 GB");
         });
     }

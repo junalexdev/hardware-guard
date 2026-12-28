@@ -21,6 +21,8 @@ sistema; también con la opción 8 del menú o `--idioma es|en|pt`).
    - Se guarda `escaneo-<equipo>-<fecha>.json` y un reporte `.html`.
    - Aparece un **código de verificación** como `S176-4BHF-NYWF-BNWN`.
    - **Tómale una foto con el celular** (o anótalo). No hace falta ninguna app.
+   - El menú te ofrece **copiar el reporte a una memoria USB** o abrir su carpeta para
+     adjuntarlo a un correo. Con ese único `.html` y la foto del código basta para comparar.
 2. **Al recogerla:** abre `hardware-guard`, elige **2) Comparar** y escribe el código de la foto.
 3. Se abre un reporte con el resultado: ✅ sin cambios · ⚠️ revisar · ❌ cambios importantes.
    Si faltaron permisos para leer alguna pieza, el resultado dice **comparación
@@ -56,8 +58,13 @@ Si el técnico cambia la RAM y enciende el equipo con internet, te enteras en el
 ```bash
 sudo hardware-guard vigilar instalar --ntfy                       # avisos con la app ntfy
 sudo hardware-guard vigilar instalar --ntfy --correo tu@correo.com # y también al correo
-sudo hardware-guard vigilar instalar --telegram-token 123:ABC... --telegram-chat 123456
+sudo hardware-guard vigilar instalar --telegram-token --telegram-chat 123456
 ```
+
+El token de Telegram (o el de un servidor ntfy privado, `--ntfy-token`) se pide sin mostrarlo.
+No lo escribas en el comando: quedaría en el historial de la terminal y en el registro de
+`sudo`, que el técnico puede leer. En un script, pásalo por la entrada estándar:
+`... --telegram-token --telegram-chat 123456 < token.txt`.
 
 También se activa desde el menú (opción 4). Luego instala la app
 [ntfy](https://ntfy.sh) (Android/iPhone, gratis, sin cuenta) y suscríbete al tema que
@@ -124,7 +131,7 @@ Descarga el ejecutable de tu sistema desde la página de
 | RAM (cada módulo) | ranura, fabricante, número de parte, número de serie, tamaño |
 | Discos internos | modelo, número de serie, tamaño, **horas de uso y encendidos (SMART)** |
 | Tarjeta gráfica | modelo, IDs PCI y del fabricante de la tarjeta |
-| Red | modelo y dirección MAC permanente |
+| Red | modelo y dirección MAC permanente (nunca una aleatoria) |
 | Batería | fabricante, número de serie, capacidad de diseño, ciclos de carga |
 | Pantalla | fabricante, modelo y número de serie (EDID) |
 
@@ -163,7 +170,8 @@ sudo hardware-guard comparar escaneo-....json --codigo XXXX-XXXX-XXXX-XXXX
 hardware-guard comparar antes.json despues.json  # compara dos registros
 hardware-guard comparar antes.json despues.json -c XXXX-... --codigo-despues YYYY-...
 hardware-guard verificar escaneo-....json --codigo XXXX-XXXX-XXXX-XXXX
-hardware-guard verificar comparacion-....html --codigo XXXX-XXXX-XXXX-XXXX
+hardware-guard verificar comparacion-....html -c XXXX-... --codigo-despues YYYY-...
+sudo hardware-guard escanear --respaldo /media/yo/MI-USB   # copia el reporte a la USB
 hardware-guard info                              # versión y huella SHA-256 del programa
 hardware-guard --idioma en scan                  # en inglés (también: pt)
 sudo hardware-guard vigilar instalar --ntfy       # ver "Modo vigilancia"
@@ -172,12 +180,15 @@ hardware-guard --help
 
 Opciones útiles: `--salida <carpeta>` (dónde guardar) y `--abrir` (abre el reporte HTML).
 
-`comparar` y `verificar` terminan con **código de salida 3** si encuentran cambios
-críticos, útil para scripts o talleres.
+`comparar` termina con **código de salida 3** si encuentra cambios críticos, y `verificar` si
+algún registro o el reporte no se pudo confirmar como auténtico. Es útil para scripts o talleres.
+
+Para verificar después un reporte de comparación, anota también el código del «después» que
+aparece al comparar: que fue un «escaneo en vivo» solo lo dice el reporte.
 
 ## Compilar desde el código
 
-Requisitos: [Rust](https://rustup.rs) estable (1.80 o superior) y, en Linux, un
+Requisitos: [Rust](https://rustup.rs) estable (1.89 o superior) y, en Linux, un
 compilador de C para enlazar (`sudo apt install build-essential`).
 
 ```bash
@@ -207,6 +218,7 @@ src/collector/           lectura de hardware
   macos.rs               system_profiler, networksetup (experimental)
   edid.rs                identificación de pantallas
 src/snapshot.rs          archivo de registro, huella, código e integridad
+src/backup.rs            copia del reporte a una memoria USB
 src/util.rs              escritura segura de archivos, limpieza de texto, programas del sistema
 src/watch/               modo vigilancia: configuración, avisos (ntfy/Telegram) y arranque automático
 src/compare.rs           reglas de comparación
@@ -240,6 +252,7 @@ Qué protege Hardware Guard y cómo:
 | Editar el registro "antes" (por ejemplo, cambiar un número de serie) | Huella SHA-256 interna: el archivo queda marcado como **ALTERADO** |
 | Reemplazar el registro por uno nuevo, con una huella válida | El código de 80 bits de tu foto ya no coincide |
 | Hacer pasar una copia del "antes" por el registro "después" | Si el "después" no está verificado con código, se marca como **sin verificar** |
+| Fabricar una comparación que incluya su propio código o diga que fue "en vivo" | `verificar` solo acepta los códigos que escribes tú (`--codigo` y `--codigo-despues`) |
 | Disco con el número de serie falsificado | Contadores SMART: si las horas bajan, o suben más de lo posible, se marca |
 | Nombre de un dispositivo USB con secuencias de escape que "dibujen" un `[OK]` falso | Se eliminan los caracteres de control de todo texto leído del hardware o de archivos |
 | Texto con HTML o JavaScript en un nombre de pieza | Todo se escapa, y el reporte tiene una política CSP que solo permite el script de imprimir |

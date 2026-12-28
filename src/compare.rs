@@ -850,7 +850,17 @@ fn compare_component(res: &mut ComponentResult, b: &Component, a: &Component, ct
     if !same_serial {
         let portable =
             !cross || (identity::serial_is_portable(b) && identity::serial_is_portable(a));
-        let (sev, note) = if portable {
+        let no_factory_mac = b.kind == Kind::Red && (b.serial.is_empty() || a.serial.is_empty());
+        let (sev, note) = if no_factory_mac {
+            (
+                Severity::Warning,
+                t!(
+                    "Uno de los escaneos no pudo leer la dirección de fábrica (por ejemplo, con la MAC aleatoria activada): no se puede confirmar que sea el mismo adaptador.",
+                    "One of the scans could not read the factory address (for example, with a random MAC enabled): it cannot be confirmed to be the same adapter.",
+                    "Uma das varreduras não conseguiu ler o endereço de fábrica (por exemplo, com o MAC aleatório ativado): não dá para confirmar que seja o mesmo adaptador."
+                ),
+            )
+        } else if portable {
             (Severity::Critical, "")
         } else {
             (Severity::Warning, other_os_note())
@@ -1509,6 +1519,27 @@ mod tests {
         assert_eq!(compare(&b, &a).severity, Severity::Warning);
         set(&mut a, "39.0 Wh", 320);
         assert_eq!(compare(&b, &a).severity, Severity::Warning);
+    }
+
+    #[test]
+    fn adapter_without_factory_mac_is_a_warning() {
+        let with = |mac: &str, pci: &str| {
+            let mut s = base();
+            s.add(
+                Component::new(Kind::Red, "wlo1")
+                    .vendor("Realtek")
+                    .serial(mac)
+                    .detail("ids_pci", pci),
+            );
+            s
+        };
+        let b = with("74:12:B3:01:02:03", "10ec:c821 sub 103c:831a");
+        let sev = |a: Snapshot| compare(&b, &a).severity;
+        assert_eq!(sev(with("", "10ec:c821 sub 103c:831a")), Severity::Warning);
+        // Otra tarjeta u otra dirección de fábrica siguen siendo críticas.
+        assert_eq!(sev(with("", "8086:2723 sub 8086:0084")), Severity::Critical);
+        let other = with("74:12:B3:01:02:04", "10ec:c821 sub 103c:831a");
+        assert_eq!(sev(other), Severity::Critical);
     }
 
     #[test]

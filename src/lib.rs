@@ -8,6 +8,7 @@
 //! - [`compare`]: compara dos registros y decide la gravedad de cada cambio.
 //! - [`identity`]: qué hace que una pieza sea la misma en otro sistema operativo.
 //! - [`report`]: reportes en terminal y HTML verificables.
+//! - [`backup`]: copia el reporte a una memoria USB.
 //! - [`watch`]: modo vigilancia (revisión automática y avisos al celular).
 //! - [`i18n`]: idiomas de la interfaz.
 //! - [`util`]: utilidades de seguridad (archivos, texto, programas).
@@ -17,6 +18,7 @@
 pub mod i18n;
 pub mod identity;
 
+pub mod backup;
 pub mod collector;
 pub mod compare;
 pub mod model;

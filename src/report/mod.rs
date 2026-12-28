@@ -70,7 +70,7 @@ pub fn evaluate(d: &ComparisonData) -> Result<Evaluated> {
             let code = &after.code;
             c.text = tf!(
                 "No verificado con código: no se puede descartar que sea una copia. Usa --codigo-despues. (código del archivo: {code})",
-                "Not verified with a code: it could be a copy. Use --codigo-despues. (file code: {code})",
+                "Not verified with a code: it could be a copy. Use --after-code. (file code: {code})",
                 "Não verificado com código: pode ser uma cópia. Use --codigo-despues. (código do arquivo: {code})"
             );
         }

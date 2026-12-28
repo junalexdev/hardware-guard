@@ -285,7 +285,7 @@ fn scan_body(d: &ScanData, l: &Loaded, off: FixedOffset, payload: &[u8]) -> Stri
     program_card(&mut b, s);
     let hint = tf!(
         "Para comprobar que este reporte no fue editado: hardware-guard verificar {} --codigo TU-CODIGO",
-        "To check this report was not edited: hardware-guard verify {} --codigo YOUR-CODE",
+        "To check this report was not edited: hardware-guard verify {} --code YOUR-CODE",
         "Para conferir que este relatório não foi editado: hardware-guard verificar {} --codigo SEU-CODIGO",
         d.archivo.replace(".json", ".html")
     );
@@ -446,7 +446,7 @@ fn comparison_body(d: &ComparisonData, ev: &Evaluated, off: FixedOffset, payload
     program_card(&mut b, &r.after);
     let hint = t!(
         "Para comprobar que este reporte no fue editado: hardware-guard verificar ESTE-ARCHIVO.html --codigo TU-CODIGO",
-        "To check this report was not edited: hardware-guard verify THIS-FILE.html --codigo YOUR-CODE",
+        "To check this report was not edited: hardware-guard verify THIS-FILE.html --code YOUR-CODE",
         "Para conferir que este relatório não foi editado: hardware-guard verificar ESTE-ARQUIVO.html --codigo SEU-CODIGO"
     );
     let title = tf!(
@@ -464,7 +464,6 @@ pub enum Content {
     Scan(Box<Loaded>),
     Comparison {
         eval: Box<Evaluated>,
-        live: bool,
         generated: chrono::DateTime<chrono::Utc>,
     },
 }
@@ -483,8 +482,13 @@ pub struct Verification {
 
 /// Verifica un reporte HTML: lo vuelve a generar desde sus datos y lo compara
 /// byte por byte con el archivo. Los códigos de los registros se comprueban
-/// después, con el código del usuario (ver `snapshot::check`).
-pub fn verify(html: &str, user_code: Option<&str>) -> Result<Verification> {
+/// después, con los códigos del usuario (ver `snapshot::check`). `after_code`
+/// es el del registro "después" de una comparación entre dos archivos.
+pub fn verify(
+    html: &str,
+    user_code: Option<&str>,
+    after_code: Option<&str>,
+) -> Result<Verification> {
     let bytes = evidence::extract(html)?;
     match Payload::from_bytes(&bytes)? {
         Payload::Scan(d) => {
@@ -507,17 +511,18 @@ pub fn verify(html: &str, user_code: Option<&str>) -> Result<Verification> {
             } else {
                 None
             };
-            // Se vuelve a evaluar con el código que escribe el usuario AHORA,
-            // no con el que dice el reporte.
+            // Se vuelve a evaluar con los códigos que escribe el usuario AHORA,
+            // no con los que dice el reporte: quien lo fabrica también pone los
+            // suyos, y siempre coinciden.
             let mut now = d.clone();
             now.codigo_antes = user_code.map(str::to_string);
+            now.codigo_despues = after_code.map(str::to_string);
             let eval = evaluate(&now)?;
             Ok(Verification {
                 untouched,
                 version: d.version,
                 content: Content::Comparison {
                     eval: Box::new(eval),
-                    live: d.despues_en_vivo,
                     generated: d.generado,
                 },
             })
@@ -592,7 +597,7 @@ mod tests {
         let a = render_scan(&p).unwrap();
         assert_eq!(a, render_scan(&p).unwrap());
         assert!(a.contains("<html lang=\"en\">"));
-        let v = verify(&a, None).unwrap();
+        let v = verify(&a, None, None).unwrap();
         assert_eq!(v.untouched, Some(true));
     }
 
@@ -600,7 +605,7 @@ mod tests {
     fn edited_report_is_detected() {
         let html = render_scan(&scan_payload(&sample(), Lang::Es)).unwrap();
         let edited = html.replacen("sda", "sdb", 1);
-        assert_eq!(verify(&edited, None).unwrap().untouched, Some(false));
+        assert_eq!(verify(&edited, None, None).unwrap().untouched, Some(false));
     }
 
     #[test]
