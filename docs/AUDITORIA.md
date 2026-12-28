@@ -1,4 +1,4 @@
-# Auditoría de seguridad — Hardware Guard 0.3.2
+# Auditoría de seguridad — Hardware Guard 0.3.3
 
 Fecha: 2026-12-21, ampliada el 2026-12-27. Revisión del código completo (versiones 0.2 y 0.3), pruebas de
 ataques simulados y prueba real en un HP 15 con Ubuntu.
@@ -75,8 +75,9 @@ permite en condiciones particulares; **Baja** = robustez o defensa en profundida
 | 34 | Baja | Los errores del sistema al guardar archivos y los de registros dañados salían en inglés. | Corregido (0.3.2) |
 | 35 | Baja | Las notas de reemplazo mostraban el número de serie sin revelar letras parecidas (ver el 11) y repetían el fabricante. | Corregido (0.3.2) |
 | 36 | Veracidad | Linux: una tarjeta SD en un lector integrado podía registrarse como disco interno. | Corregido (0.3.2): se reconoce por su tipo en `/sys`; falta probarlo con un lector real |
+| 37 | Baja | Vigilancia: los errores de red al enviar un aviso salían en inglés y sin decir qué revisar. | Corregido (0.3.3) |
 
-**Total: 36 hallazgos** (5 altos, 9 medios, 12 bajos, 10 de veracidad). Todos corregidos
+**Total: 37 hallazgos** (5 altos, 9 medios, 13 bajos, 10 de veracidad). Todos corregidos
 o mitigados; ninguno conocido queda abierto.
 
 ## Riesgos aceptados (límites que ningún programa puede eliminar)

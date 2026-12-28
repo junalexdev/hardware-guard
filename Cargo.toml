@@ -1,6 +1,6 @@
 [package]
 name = "hardware-guard"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 rust-version = "1.80"
 description = "Registra el hardware de tu computadora antes de llevarla al servicio técnico y detecta si alguna pieza fue cambiada."
