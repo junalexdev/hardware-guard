@@ -153,9 +153,33 @@ impl Component {
         }
     }
 
-    /// Fabricante + modelo.
+    /// Fabricante + modelo, tal como se muestran. No repite el fabricante si
+    /// el modelo ya lo incluye ("HP" + "HP Laptop 15" → "HP Laptop 15") y usa
+    /// el nombre comercial de los fabricantes de CPU ("GenuineIntel" →
+    /// "Intel"). Solo afecta a lo que se ve: los datos guardados no cambian.
+    pub fn display_name(&self) -> String {
+        let vendor = match self.vendor.as_str() {
+            "GenuineIntel" => "Intel",
+            "AuthenticAMD" => "AMD",
+            v => v,
+        };
+        let model = self.model.trim();
+        let repeated = !vendor.is_empty()
+            && model
+                .get(..vendor.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(vendor))
+            && (model.len() == vendor.len()
+                || model[vendor.len()..].starts_with([' ', '-', '_', '(']));
+        if repeated || vendor.is_empty() {
+            model.to_string()
+        } else {
+            format!("{vendor} {model}").trim().to_string()
+        }
+    }
+
+    /// Fabricante + modelo, o "(sin nombre)".
     pub fn name(&self) -> String {
-        let n = format!("{} {}", self.vendor, self.model).trim().to_string();
+        let n = self.display_name();
         if n.is_empty() {
             t!("(sin nombre)", "(no name)", "(sem nome)").into()
         } else {
@@ -165,13 +189,11 @@ impl Component {
 
     /// Descripción con número de serie, para notas de "posible reemplazo".
     pub fn describe(&self) -> String {
-        let mut parts: Vec<String> = [&self.vendor, &self.model]
-            .into_iter()
-            .filter(|p| !p.is_empty())
-            .cloned()
-            .collect();
+        let mut parts = vec![self.display_name()];
+        parts.retain(|p| !p.is_empty());
         if !self.serial.is_empty() {
-            parts.push(format!("S/N {}", self.serial));
+            // Revelado: aquí también se compara a la vista con otro número.
+            parts.push(format!("S/N {}", crate::util::reveal(&self.serial)));
         }
         if parts.is_empty() {
             self.title()
@@ -201,8 +223,30 @@ impl Component {
     /// con `conexion = interna`.
     pub fn is_external(&self) -> bool {
         match self.kind {
-            Kind::Monitor => self.details.get("conexion").map(String::as_str) != Some("interna"),
+            // Los registros antiguos no marcaban la pantalla interna: también
+            // la delata su conector.
+            Kind::Monitor => {
+                self.details.get("conexion").map(String::as_str) != Some("interna")
+                    && !["eDP", "LVDS", "DSI"]
+                        .iter()
+                        .any(|p| self.slot.starts_with(p))
+            }
             _ => self.is_usb(),
+        }
+    }
+
+    /// Dispositivo que con certeza se enchufa por fuera: un monitor externo o
+    /// un adaptador USB. A diferencia de [`Component::is_external`], ante la
+    /// duda (una placa ARM cuya red no es PCI) responde que no.
+    pub fn is_pluggable(&self) -> bool {
+        match self.kind {
+            Kind::Monitor => self.is_external(),
+            _ => {
+                self.details
+                    .get("conexion")
+                    .is_some_and(|c| c.eq_ignore_ascii_case("usb"))
+                    || self.slot.to_uppercase().starts_with("USB\\")
+            }
         }
     }
 
@@ -393,6 +437,44 @@ pub fn clean_serial(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_name_does_not_repeat_vendor() {
+        let c = |v: &str, m: &str| {
+            Component::new(Kind::Sistema, "")
+                .vendor(v)
+                .model(m)
+                .display_name()
+        };
+        assert_eq!(c("HP", "HP Laptop 15-ef1xxx"), "HP Laptop 15-ef1xxx");
+        assert_eq!(c("AuthenticAMD", "AMD Ryzen 3 4300U"), "AMD Ryzen 3 4300U");
+        assert_eq!(
+            c("GenuineIntel", "Intel(R) Core(TM) i5"),
+            "Intel(R) Core(TM) i5"
+        );
+        assert_eq!(c("Samsung", "SSD 980"), "Samsung SSD 980");
+        assert_eq!(c("HPE", "HPEX 1"), "HPE HPEX 1");
+        assert_eq!(c("HP", "HP"), "HP");
+        assert_eq!(c("", "X"), "X");
+        assert_eq!(c("Dell", ""), "Dell");
+    }
+
+    #[test]
+    fn description_is_short_and_reveals_lookalikes() {
+        let c = |serial: &str| {
+            Component::new(Kind::Disco, "sda")
+                .vendor("Samsung")
+                .model("Samsung SSD 980")
+                .serial(serial)
+                .describe()
+        };
+        assert_eq!(c("S1"), "Samsung SSD 980 S/N S1");
+        assert_eq!(c("\u{0405}1"), "Samsung SSD 980 S/N \\u{0405}1");
+        assert_eq!(
+            Component::new(Kind::Disco, "sda").describe(),
+            "Almacenamiento (sda)"
+        );
+    }
 
     #[test]
     fn clean_serial_discards_placeholders() {

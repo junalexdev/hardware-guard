@@ -46,6 +46,16 @@ fn agent(allow_http: bool) -> ureq::Agent {
         .into()
 }
 
+/// Solo una respuesta 2xx significa que el aviso se entregó. Las redirecciones
+/// no se siguen y ureq no las trata como error: hay que comprobarlas aquí.
+fn delivered<B>(resp: ureq::http::Response<B>) -> Result<()> {
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("HTTP {}", status.as_u16());
+    }
+    Ok(())
+}
+
 /// Envía un aviso por ntfy: JSON a la raíz del servidor (el tema va en el cuerpo).
 fn send_ntfy(n: &Ntfy, m: &Message) -> Result<()> {
     let mut body = json!({
@@ -65,7 +75,8 @@ fn send_ntfy(n: &Ntfy, m: &Message) -> Result<()> {
         req = req.header("Authorization", &format!("Bearer {t}"));
     }
     req.send(body.to_string())
-        .map(|_| ())
+        .map_err(anyhow::Error::from)
+        .and_then(delivered)
         .map_err(|e| anyhow!("ntfy ({}): {e}", n.servidor))
 }
 
@@ -81,7 +92,8 @@ fn send_telegram(t: &Telegram, m: &Message) -> Result<()> {
         .post(&url)
         .header("Content-Type", "application/json")
         .send(body.to_string())
-        .map(|_| ())
+        .map_err(anyhow::Error::from)
+        .and_then(delivered)
         // El error podría incluir la URL con el token: se oculta.
         .map_err(|e| anyhow!("Telegram: {}", e.to_string().replace(&t.token, "***")))
 }
@@ -233,6 +245,14 @@ mod tests {
     fn server_error_is_reported() {
         let (url, h) = server(500);
         assert!(send(&cfg(&url), &msg()).is_err());
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn redirect_is_not_a_delivery() {
+        let (url, h) = server(302);
+        let e = send(&cfg(&url), &msg()).unwrap_err().to_string();
+        assert!(e.contains("302"), "{e}");
         h.join().unwrap();
     }
 

@@ -2,6 +2,7 @@
 //! enlaces simbólicos, limpieza de texto no confiable, ejecución de programas
 //! solo desde carpetas del sistema y codificaciones (base64, hexadecimal).
 
+use crate::t;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -215,22 +216,121 @@ pub fn read_limited(path: &Path) -> io::Result<String> {
     use std::io::Read;
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_REGULAR));
     }
     if meta.len() > MAX_FILE_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, TOO_LARGE));
     }
     let f = File::open(path)?;
     let mut s = String::new();
     f.take(MAX_FILE_BYTES + 1).read_to_string(&mut s)?;
     if s.len() as u64 > MAX_FILE_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, TOO_LARGE));
     }
     Ok(s)
 }
+
+/// Explica en el idioma del usuario por qué no se pudo leer un archivo (los
+/// mensajes del sistema operativo vienen en inglés o en el idioma del sistema).
+pub fn describe_io(e: &io::Error) -> String {
+    use io::ErrorKind as K;
+    let text = e.to_string();
+    match e.kind() {
+        K::NotFound => t!(
+            "el archivo no existe",
+            "the file does not exist",
+            "o arquivo não existe"
+        )
+        .into(),
+        K::PermissionDenied => t!(
+            "no hay permiso para leerlo",
+            "permission denied",
+            "sem permissão para lê-lo"
+        )
+        .into(),
+        K::InvalidInput if text == NOT_REGULAR => t!(
+            "no es un archivo normal (¿es una carpeta?)",
+            "it is not a regular file (is it a folder?)",
+            "não é um arquivo comum (é uma pasta?)"
+        )
+        .into(),
+        K::InvalidData if text == TOO_LARGE => t!(
+            "es demasiado grande para ser un registro o un reporte",
+            "it is too large to be a record or a report",
+            "é grande demais para ser um registro ou relatório"
+        )
+        .into(),
+        K::InvalidData => t!(
+            "no es un archivo de texto",
+            "it is not a text file",
+            "não é um arquivo de texto"
+        )
+        .into(),
+        _ => text,
+    }
+}
+
+/// Explica un error del sistema al crear, guardar o borrar archivos.
+fn describe_os(e: &io::Error) -> String {
+    use io::ErrorKind as K;
+    // Códigos sin un ErrorKind disponible en la versión mínima de Rust (1.80).
+    let (full, read_only): (&[i32], &[i32]) = if cfg!(windows) {
+        (&[39, 112], &[19])
+    } else {
+        (&[28], &[30])
+    };
+    match (e.kind(), e.raw_os_error()) {
+        (_, Some(c)) if full.contains(&c) => t!(
+            "no queda espacio en el disco",
+            "there is no space left on the disk",
+            "não há mais espaço no disco"
+        )
+        .into(),
+        (_, Some(c)) if read_only.contains(&c) => t!(
+            "el disco es de solo lectura",
+            "the disk is read-only",
+            "o disco é somente leitura"
+        )
+        .into(),
+        (K::NotFound, _) => t!(
+            "el archivo o la carpeta no existe",
+            "the file or folder does not exist",
+            "o arquivo ou a pasta não existe"
+        )
+        .into(),
+        (K::PermissionDenied, _) => {
+            t!("permiso denegado", "permission denied", "permissão negada").into()
+        }
+        (K::AlreadyExists, _) => t!(
+            "ya existe un archivo con ese nombre",
+            "a file with that name already exists",
+            "já existe um arquivo com esse nome"
+        )
+        .into(),
+        _ => describe_io(e),
+    }
+}
+
+/// Texto de un error con todas sus causas, en el idioma del usuario: traduce
+/// las que vienen del sistema operativo o del lector de JSON.
+pub fn describe_error(e: &anyhow::Error) -> String {
+    let parts: Vec<String> = e
+        .chain()
+        .map(|cause| {
+            if let Some(e) = cause.downcast_ref::<io::Error>() {
+                describe_os(e)
+            } else if let Some(e) = cause.downcast_ref::<serde_json::Error>() {
+                crate::snapshot::describe_json(e)
+            } else {
+                cause.to_string()
+            }
+        })
+        .collect();
+    clean_text(&parts.join(": "))
+}
+
+const NOT_REGULAR: &str = "not a regular file";
+const TOO_LARGE: &str = "file too large";
 
 /// La carpeta permite crear archivos (prueba con un nombre aleatorio).
 pub fn writable(dir: &Path) -> bool {
@@ -382,6 +482,27 @@ mod tests {
         let h = self_sha256();
         assert_eq!(h.len(), 64);
         assert!(h.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn system_errors_are_translated() {
+        use crate::i18n::{with, Lang};
+        use anyhow::Context;
+        let denied = || -> anyhow::Error {
+            let e = io::Error::from(io::ErrorKind::PermissionDenied);
+            Err::<(), _>(e).context("no se pudo guardar").unwrap_err()
+        };
+        assert_eq!(
+            describe_error(&denied()),
+            "no se pudo guardar: permiso denegado"
+        );
+        with(Lang::Pt, || {
+            assert!(describe_error(&denied()).ends_with("permissão negada"))
+        });
+        let full = io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        assert_eq!(describe_error(&full.into()), "no queda espacio en el disco");
+        let json = serde_json::from_str::<u8>("{").unwrap_err();
+        assert!(!describe_error(&json.into()).contains("EOF"));
     }
 
     #[test]

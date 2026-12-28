@@ -75,11 +75,15 @@ Detalles:
 - Los avisos dicen **qué** cambió ("Memoria RAM (DIMM A): cambió: Número de serie"),
   pero nunca incluyen números de serie.
 - El mismo problema no se repite en cada revisión; sí se avisa cuando aparece uno nuevo
-  o cuando todo vuelve a la normalidad. Con `--siempre` avisa en cada revisión.
-- Conectar o desconectar un monitor externo o un adaptador USB no genera avisos.
+  o cuando todo vuelve a la normalidad. Con `--siempre` avisa en cada revisión, y con
+  `--latido` recuerda una vez al día un problema sin resolver.
+- Conectar, desconectar o cambiar un monitor externo o un adaptador USB no genera avisos.
 - Si no hay internet, el aviso se reintenta durante 10 minutos y queda pendiente para la
-  siguiente revisión.
-- **Aceptar cambios y desinstalar también te avisan**: si otra persona lo hace, te enteras.
+  siguiente revisión, aunque apaguen el equipo mientras tanto.
+- **Aceptar cambios, reinstalar y desinstalar también te avisan**: si otra persona lo hace,
+  te enteras. Al reinstalar se avisa al canal que había antes. Sin internet, el aviso queda
+  pendiente, salvo al desinstalar: ahí ya no queda nada en el equipo que pueda enviarlo
+  (para detectarlo sirve `--latido`).
 - Cada aviso incluye el código del registro base: si cambia sin que tú hayas aceptado
   cambios, alguien alteró la vigilancia.
 
@@ -132,6 +136,11 @@ Reglas de comparación:
 - Si un escaneo se hizo sin permisos de administrador, los datos que faltan se
   reportan como aviso, no como cambio; y las piezas que no se pudieron leer se
   marcan como **no comparadas**, no como "ya no está".
+- Si los escaneos se hicieron desde **sistemas operativos distintos**, solo se compara lo
+  que ambos informan igual, y el resultado dice **comparación parcial**: nunca "sin cambios".
+- Si los IDs PCI coinciden, un nombre distinto de la tarjeta gráfica o de red es solo
+  informativo: lo que cambió es la base de datos de nombres del sistema.
+- Conectar otro monitor externo en el mismo puerto es un aviso, no un cambio crítico.
 - Actualizar la BIOS o el firmware de un disco es un aviso (no un cambio de pieza);
   un cambio de controlador (software) es solo informativo.
 - Un escaneo hecho dentro de una **máquina virtual** se marca: sus datos no son de hardware real.
@@ -195,6 +204,7 @@ src/snapshot.rs          archivo de registro, huella, código e integridad
 src/util.rs              escritura segura de archivos, limpieza de texto, programas del sistema
 src/watch/               modo vigilancia: configuración, avisos (ntfy/Telegram) y arranque automático
 src/compare.rs           reglas de comparación
+src/identity.rs          identidad de una pieza entre sistemas (IDs PCI, series)
 src/report/              reporte en terminal y HTML verificable (evidence.rs: datos incluidos)
 src/i18n.rs              idiomas (español, inglés, portugués)
 tests/seguridad.rs       ataques simulados contra registros y reportes
@@ -253,8 +263,9 @@ Lo que **no** puede evitar (y nadie podría desde software):
 - El ejecutable que llevas en la USB debe seguir siendo tuyo: no dejes la USB con el equipo.
 
 - Si el técnico controla el sistema operativo, podría falsear lo que ve el programa.
-  Para máxima seguridad, compara arrancando desde una **USB de Linux "live"** con una
-  copia de Hardware Guard descargada de GitHub.
+  Para máxima seguridad, arranca desde una **USB de Linux "live"** con una copia de
+  Hardware Guard descargada de GitHub y haz desde ella **los dos escaneos** (antes y
+  después): entre Windows y Linux la comparación es solo parcial.
 - Un reporte de comparación prueba que *esos* registros dan *ese* resultado; el
   "después" solo vale si hiciste tú la comparación al recoger el equipo.
 

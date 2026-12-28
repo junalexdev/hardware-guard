@@ -15,8 +15,12 @@ fi
 echo "Hardware Guard necesita permisos de administrador para leer los números"
 echo "de serie de la placa, la RAM y las horas de uso del disco."
 echo
-# Solo se pasan las variables necesarias para abrir el reporte en el navegador.
-if ! sudo --preserve-env=DISPLAY,WAYLAND_DISPLAY,XDG_RUNTIME_DIR,DBUS_SESSION_BUS_ADDRESS "$BIN" "$@"; then
+# Los permisos se piden aparte: así un código de salida distinto de 0 del
+# programa (3 = cambios críticos) no se confunde con una contraseña rechazada.
+if sudo -v; then
+  # Solo se pasan las variables necesarias para abrir el reporte en el navegador.
+  sudo --preserve-env=DISPLAY,WAYLAND_DISPLAY,XDG_RUNTIME_DIR,DBUS_SESSION_BUS_ADDRESS "$BIN" "$@"
+else
   echo
   echo "No se obtuvieron permisos de administrador: se ejecutará con datos limitados."
   "$BIN" "$@"

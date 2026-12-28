@@ -10,7 +10,11 @@
 //!   controlador) se distinguen de los cambios de pieza.
 //! - Los contadores que solo crecen (horas de uso, ciclos) delatan un disco o
 //!   una batería distintos aunque alguien copie el número de serie.
+//! - El nombre de una pieza no es su identidad: si los IDs PCI coinciden, un
+//!   nombre distinto solo refleja otra base de datos de nombres; y entre dos
+//!   sistemas operativos solo se compara lo que ambos informan igual.
 
+use crate::identity::{self, PciId};
 use crate::model::{
     Component, Kind, Snapshot, COUNTER_BATTERY_CYCLES, COUNTER_POWER_CYCLES, COUNTER_POWER_ON_HOURS,
 };
@@ -74,6 +78,9 @@ pub struct Change {
     pub after: String,
     pub severity: Severity,
     pub note: String,
+    /// El valor nuevo varía solo con el uso (horas, ciclos) o con la medición:
+    /// que siga variando no es un hallazgo nuevo (ver el modo vigilancia).
+    pub volatile: bool,
 }
 
 /// Comparación de un componente.
@@ -119,8 +126,18 @@ impl ComponentResult {
             after,
             severity: sev,
             note: note.to_string(),
+            volatile: false,
         });
         self.raise(sev);
+    }
+
+    /// En la misma posición hay ahora otro dispositivo externo (se conectó
+    /// otro monitor al mismo puerto).
+    fn swapped_external(&self) -> bool {
+        self.status == Status::Changed
+            && [&self.before, &self.after]
+                .into_iter()
+                .all(|c| c.as_ref().is_some_and(Component::is_pluggable))
     }
 
     /// El componente más reciente disponible (el de "después" si existe).
@@ -148,9 +165,16 @@ impl Report {
         self.results.iter().filter(|r| r.status == s).count()
     }
 
-    /// Hubo piezas que no se pudieron comparar.
+    /// Hubo piezas o datos que no se pudieron comparar (piezas sin leer o
+    /// algún escaneo sin permisos de administrador).
     pub fn incomplete(&self) -> bool {
-        self.count(Status::NotRead) > 0
+        self.count(Status::NotRead) > 0 || !self.before.elevated || !self.after.elevated
+    }
+
+    /// Los escaneos son de sistemas operativos distintos: solo se compara lo
+    /// que ambos informan igual.
+    pub fn different_os(&self) -> bool {
+        identity::different_os(&self.before, &self.after)
     }
 
     /// Resume el resultado en una frase. Nunca dice "sin cambios" si la
@@ -161,6 +185,12 @@ impl Report {
                 "Se detectaron cambios importantes en el hardware",
                 "Important hardware changes were detected",
                 "Foram detectadas mudanças importantes no hardware"
+            )
+            .into(),
+            Severity::Warning if self.different_os() => t!(
+                "Comparación parcial entre sistemas operativos distintos: no se puede afirmar que no haya cambios (revisa el detalle)",
+                "Partial comparison between different operating systems: it cannot be stated that nothing changed (see the details)",
+                "Comparação parcial entre sistemas operacionais diferentes: não dá para afirmar que não houve mudanças (veja os detalhes)"
             )
             .into(),
             Severity::Warning if self.incomplete() => t!(
@@ -191,14 +221,16 @@ impl Report {
     }
 
     /// Hallazgos que merecen un aviso en el modo vigilancia: todo lo que sea
-    /// aviso o crítico, salvo conectar o desconectar dispositivos externos.
+    /// aviso o crítico, salvo conectar, desconectar o cambiar dispositivos
+    /// externos.
     pub fn alerts(&self) -> Vec<&ComponentResult> {
         self.results
             .iter()
             .filter(|r| r.severity >= Severity::Warning)
             .filter(|r| {
                 let plug = matches!(r.status, Status::Missing | Status::New);
-                !(plug && r.severity < Severity::Critical && r.component().is_external())
+                let unplugged = plug && r.component().is_external();
+                !((unplugged || r.swapped_external()) && r.severity < Severity::Critical)
             })
             .collect()
     }
@@ -206,15 +238,21 @@ impl Report {
 
 /// Empareja las piezas de ambos escaneos: primero por número de serie (así un
 /// disco que pasó de "sda" a "sdb" se reconoce) y luego por posición.
+/// Entre sistemas operativos distintos (`cross`) las posiciones tienen otro
+/// nombre: se usan además los IDs PCI y, si solo queda una pieza de un tipo a
+/// cada lado, se comparan entre sí.
 /// Devuelve, para cada pieza de `before`, el índice de su pareja en `after`.
-fn pair(before: &[Component], after: &[Component]) -> Vec<Option<usize>> {
+fn pair(before: &[Component], after: &[Component], cross: bool) -> Vec<Option<usize>> {
     let mut used = vec![false; after.len()];
     let mut pairs = vec![None; before.len()];
     for (i, b) in before.iter().enumerate() {
         if b.serial.is_empty() {
             continue;
         }
-        let same = |a: &Component| a.kind == b.kind && a.serial == b.serial;
+        let same = |a: &Component| {
+            a.kind == b.kind
+                && (a.serial == b.serial || (cross && identity::same_serial_across_os(b, a)))
+        };
         // Si hay varias con el mismo número de serie, se prefiere la que está
         // en la misma posición.
         let found = (0..after.len())
@@ -236,6 +274,32 @@ fn pair(before: &[Component], after: &[Component]) -> Vec<Option<usize>> {
             pairs[i] = Some(j);
         }
     }
+    if !cross {
+        return pairs;
+    }
+    for (i, b) in before.iter().enumerate() {
+        let Some(id) = PciId::of(b).filter(|_| pairs[i].is_none()) else {
+            continue;
+        };
+        if let Some(j) = (0..after.len()).find(|&j| {
+            !used[j] && after[j].kind == b.kind && PciId::of(&after[j]).is_some_and(|x| x.same(&id))
+        }) {
+            used[j] = true;
+            pairs[i] = Some(j);
+        }
+    }
+    for i in 0..before.len() {
+        let kind = before[i].kind;
+        let left_before =
+            (0..before.len()).filter(|&x| pairs[x].is_none() && before[x].kind == kind);
+        let left_after: Vec<usize> = (0..after.len())
+            .filter(|&j| !used[j] && after[j].kind == kind)
+            .collect();
+        if let (None, 1, [j]) = (pairs[i], left_before.count(), left_after.as_slice()) {
+            used[*j] = true;
+            pairs[i] = Some(*j);
+        }
+    }
     pairs
 }
 
@@ -253,16 +317,39 @@ fn general_notes(rep: &mut Report, elapsed_h: f64) {
             Severity::Warning,
         );
     }
-    if before.elevated && !after.elevated {
+    if rep.different_os() {
+        let (b, a) = (&before.os, &after.os);
         rep.flag(
-            t!(
-                "El primer escaneo se hizo como administrador y este no: ejecuta de nuevo como administrador para una comparación completa.",
-                "The first scan ran as administrator and this one did not: run again as administrator for a complete comparison.",
-                "A primeira varredura foi feita como administrador e esta não: execute de novo como administrador para uma comparação completa."
-            )
-            .into(),
+            tf!(
+                "Los escaneos se hicieron desde sistemas operativos distintos ({b} y {a}), que nombran las piezas de otra forma: solo se comparó lo que ambos informan igual. Para una comparación completa, haz los dos escaneos desde el mismo sistema (por ejemplo, la misma USB de Linux «live»).",
+                "The scans were made from different operating systems ({b} and {a}), which name parts differently: only what both report the same way was compared. For a complete comparison, run both scans from the same system (for example, the same «live» Linux USB).",
+                "As varreduras foram feitas em sistemas operacionais diferentes ({b} e {a}), que dão outros nomes às peças: só foi comparado o que ambos informam igual. Para uma comparação completa, faça as duas varreduras no mesmo sistema (por exemplo, o mesmo pendrive Linux «live»)."
+            ),
             Severity::Warning,
         );
+    }
+    // Sin permisos de administrador faltan números de serie y contadores: la
+    // comparación nunca puede darse por completa.
+    let elevation_note = match (before.elevated, after.elevated) {
+        (true, false) => Some(t!(
+            "El primer escaneo se hizo como administrador y este no: ejecuta de nuevo como administrador para una comparación completa.",
+            "The first scan ran as administrator and this one did not: run again as administrator for a complete comparison.",
+            "A primeira varredura foi feita como administrador e esta não: execute de novo como administrador para uma comparação completa."
+        )),
+        (false, true) => Some(t!(
+            "El primer escaneo se hizo sin permisos de administrador: le faltan números de serie y horas de uso, así que esos datos no se pudieron comparar.",
+            "The first scan ran without administrator rights: it lacks serial numbers and usage hours, so those values could not be compared.",
+            "A primeira varredura foi feita sem permissões de administrador: faltam números de série e horas de uso, então esses dados não puderam ser comparados."
+        )),
+        (false, false) => Some(t!(
+            "Ninguno de los dos escaneos se hizo como administrador: faltan números de serie y horas de uso, así que la comparación es incompleta. Para una comparación completa, escanea como administrador antes de entregar el equipo y al recogerlo.",
+            "Neither scan ran as administrator: serial numbers and usage hours are missing, so the comparison is incomplete. For a complete comparison, scan as administrator before handing over the computer and when picking it up.",
+            "Nenhuma das duas varreduras foi feita como administrador: faltam números de série e horas de uso, então a comparação está incompleta. Para uma comparação completa, faça a varredura como administrador antes de entregar o computador e ao buscá-lo."
+        )),
+        (true, true) => None,
+    };
+    if let Some(note) = elevation_note {
+        rep.flag(note.into(), Severity::Warning);
     }
     if !before.host.is_empty() && !after.host.is_empty() && before.host != after.host {
         let (b, a) = (&before.host, &after.host);
@@ -336,7 +423,14 @@ pub fn compare(before: &Snapshot, after: &Snapshot) -> Report {
     let elapsed_h = (after.created - before.created).num_seconds() as f64 / 3600.0;
     general_notes(&mut rep, elapsed_h);
 
-    let pairs = pair(&before.components, &after.components);
+    let cross = rep.different_os();
+    let ctx = Context {
+        elapsed_h,
+        before_elevated: before.elevated,
+        after_elevated: after.elevated,
+        cross,
+    };
+    let pairs = pair(&before.components, &after.components, cross);
     let mut used = vec![false; after.components.len()];
 
     for (b, p) in before.components.iter().zip(&pairs) {
@@ -360,6 +454,9 @@ pub fn compare(before: &Snapshot, after: &Snapshot) -> Report {
                         )
                         .into(),
                     );
+                } else if cross && !identity::serial_is_portable(b) {
+                    res.raise(Severity::Warning);
+                    res.notes.push(other_os_note().into());
                 } else {
                     res.raise(Severity::Critical);
                 }
@@ -369,7 +466,10 @@ pub fn compare(before: &Snapshot, after: &Snapshot) -> Report {
                 used[*j] = true;
                 let a = &after.components[*j];
                 let mut res = ComponentResult::new(a, Status::Same);
-                compare_component(&mut res, b, a, elapsed_h, before.elevated, after.elevated);
+                compare_component(&mut res, b, a, &ctx);
+                if b.is_pluggable() && a.is_pluggable() {
+                    soften_external(&mut res);
+                }
                 if !res.changes.is_empty() {
                     res.status = Status::Changed;
                 }
@@ -401,7 +501,44 @@ pub fn compare(before: &Snapshot, after: &Snapshot) -> Report {
         rep.results.push(res);
     }
 
-    mark_replacements(&mut rep);
+    // Un tipo de pieza que no se pudo leer y del que no quedó ninguna fila
+    // (por ejemplo, la RAM sin sudo en los dos escaneos): sin esta fila el
+    // resultado diría "sin cambios" sin haberla comparado nunca.
+    let mut unread: Vec<Kind> = before.unread.iter().chain(&after.unread).copied().collect();
+    unread.sort();
+    unread.dedup();
+    for kind in unread {
+        if rep.results.iter().any(|r| r.kind == kind) {
+            continue;
+        }
+        let c = Component::new(kind, "").model(t!(
+            "(no se pudo leer)",
+            "(could not be read)",
+            "(não foi possível ler)"
+        ));
+        let mut res = ComponentResult::new(&c, Status::NotRead);
+        let note = match (before.unread.contains(&kind), after.unread.contains(&kind)) {
+            (true, true) => t!(
+                "No se pudo leer en ninguno de los dos escaneos: esta pieza no se comparó.",
+                "It could not be read in either scan: this part was not compared.",
+                "Não foi possível ler em nenhuma das duas varreduras: esta peça não foi comparada."
+            )
+            .to_string(),
+            (false, true) => not_read_after_note(),
+            _ => t!(
+                "El primer escaneo no pudo leer este tipo de pieza: no se puede confirmar que sea la original.",
+                "The first scan could not read this kind of part: it cannot be confirmed to be the original.",
+                "A primeira varredura não pôde ler este tipo de peça: não dá para confirmar que seja a original."
+            )
+            .to_string(),
+        };
+        res.notes.push(note);
+        res.raise(Severity::Warning);
+        res.after = Some(c);
+        rep.results.push(res);
+    }
+
+    mark_replacements(&mut rep, cross);
 
     rep.results
         .sort_by(|a, b| (a.kind, &a.slot).cmp(&(b.kind, &b.slot)));
@@ -422,33 +559,58 @@ fn not_read_after_note() -> String {
     .into()
 }
 
+/// Candidatos de reemplazo que se describen por pieza. Un equipo real tiene
+/// muy pocos; sin límite, dos registros fabricados con cientos de piezas
+/// distintas generarían cientos de MB de notas.
+const MAX_CANDIDATES: usize = 4;
+
 /// Una pieza que "falta" y otra "nueva" del mismo tipo suelen ser un reemplazo.
-fn mark_replacements(rep: &mut Report) {
+fn mark_replacements(rep: &mut Report, cross: bool) {
     let missing = idx(&rep.results, Status::Missing);
     let new = idx(&rep.results, Status::New);
+    let mut candidates = vec![0; rep.results.len()];
     for &m in &missing {
         for &n in &new {
             if rep.results[m].kind != rep.results[n].kind {
                 continue;
             }
-            let new_desc = rep.results[n].component().describe();
-            let old_desc = rep.results[m].component().describe();
-            rep.results[m].notes.push(tf!(
-                "Posible reemplazo por: {new_desc}",
-                "Possibly replaced by: {new_desc}",
-                "Possível substituição por: {new_desc}"
-            ));
-            rep.results[n].notes.push(tf!(
-                "Posiblemente reemplaza a: {old_desc}",
-                "Possibly replaces: {old_desc}",
-                "Possivelmente substitui: {old_desc}"
-            ));
+            candidates[m] += 1;
+            candidates[n] += 1;
+            if candidates[m] <= MAX_CANDIDATES {
+                let new_desc = rep.results[n].component().describe();
+                rep.results[m].notes.push(tf!(
+                    "Posible reemplazo por: {new_desc}",
+                    "Possibly replaced by: {new_desc}",
+                    "Possível substituição por: {new_desc}"
+                ));
+            }
+            if candidates[n] <= MAX_CANDIDATES {
+                let old_desc = rep.results[m].component().describe();
+                rep.results[n].notes.push(tf!(
+                    "Posiblemente reemplaza a: {old_desc}",
+                    "Possibly replaces: {old_desc}",
+                    "Possivelmente substitui: {old_desc}"
+                ));
+            }
             rep.results[m].replacement = true;
             rep.results[n].replacement = true;
-            if !rep.results[m].component().is_external() {
+            let certain = !cross
+                || (identity::serial_is_portable(rep.results[m].component())
+                    && identity::serial_is_portable(rep.results[n].component()));
+            if certain && !rep.results[m].component().is_external() {
                 rep.results[m].raise(Severity::Critical);
                 rep.results[n].raise(Severity::Critical);
             }
+        }
+    }
+    for (res, total) in rep.results.iter_mut().zip(candidates) {
+        let more = total.saturating_sub(MAX_CANDIDATES);
+        if more > 0 {
+            res.notes.push(tf!(
+                "…y {more} más del mismo tipo.",
+                "…and {more} more of the same kind.",
+                "…e mais {more} do mesmo tipo."
+            ));
         }
     }
 }
@@ -457,6 +619,52 @@ fn idx(results: &[ComponentResult], s: Status) -> Vec<usize> {
     (0..results.len())
         .filter(|&i| results[i].status == s)
         .collect()
+}
+
+/// Condiciones en que se hicieron los dos escaneos.
+struct Context {
+    /// Horas entre un escaneo y otro.
+    elapsed_h: f64,
+    before_elevated: bool,
+    after_elevated: bool,
+    /// Sistemas operativos distintos.
+    cross: bool,
+}
+
+/// Conectar otro monitor en el mismo puerto no es un cambio de pieza del
+/// equipo: se informa como aviso, igual que desconectarlo.
+fn soften_external(res: &mut ComponentResult) {
+    if res.changes.is_empty() {
+        return;
+    }
+    for c in &mut res.changes {
+        c.severity = c.severity.min(Severity::Warning);
+    }
+    res.severity = res.severity.min(Severity::Warning);
+    res.notes.push(
+        t!(
+            "Es un dispositivo externo: puede ser otro aparato conectado en el mismo puerto.",
+            "This is an external device: it may be another one plugged into the same port.",
+            "É um dispositivo externo: pode ser outro aparelho conectado na mesma porta."
+        )
+        .into(),
+    );
+}
+
+fn other_os_note() -> &'static str {
+    t!(
+        "Cada sistema operativo informa este dato de otra forma: no se puede confirmar si es la misma pieza.",
+        "Each operating system reports this value differently: it cannot be confirmed whether it is the same part.",
+        "Cada sistema operacional informa este dado de outra forma: não dá para confirmar se é a mesma peça."
+    )
+}
+
+fn renamed_note() -> &'static str {
+    t!(
+        "Es la misma pieza (coincide su identificador): solo cambió el nombre que le da el sistema.",
+        "It is the same part (its identifier matches): only the name given by the system changed.",
+        "É a mesma peça (o identificador coincide): só mudou o nome dado pelo sistema."
+    )
 }
 
 fn unreadable() -> &'static str {
@@ -542,14 +750,13 @@ fn measurement_noise(key: &str, before: &str, after: &str) -> bool {
     }
 }
 
-fn compare_component(
-    res: &mut ComponentResult,
-    b: &Component,
-    a: &Component,
-    elapsed_h: f64,
-    before_elevated: bool,
-    after_elevated: bool,
-) {
+fn compare_component(res: &mut ComponentResult, b: &Component, a: &Component, ctx: &Context) {
+    let &Context {
+        elapsed_h,
+        before_elevated,
+        after_elevated,
+        cross,
+    } = ctx;
     // Registra el cambio de un campo. Un dato vacío por falta de permisos no
     // es un cambio de pieza: se informa como aviso con la solución.
     let field = |res: &mut ComponentResult,
@@ -559,7 +766,8 @@ fn compare_component(
                  shown: (String, String),
                  sev: Severity,
                  note: &str| {
-        if bv == av {
+        // Entre sistemas distintos, que uno no informe un dato es lo normal.
+        if bv == av || (cross && (bv.is_empty() || av.is_empty())) {
             return;
         }
         if av.is_empty() && !after_elevated {
@@ -591,7 +799,7 @@ fn compare_component(
     let reveal = |b: &str, a: &str| (crate::util::reveal(b), crate::util::reveal(a));
     let plain = |b: &str, a: &str| (b.to_string(), a.to_string());
 
-    if b.slot != a.slot {
+    if b.slot != a.slot && (!cross || b.kind == Kind::Ram) {
         if b.kind == Kind::Ram {
             res.change(
                 t!("Posición", "Position", "Posição"),
@@ -615,61 +823,116 @@ fn compare_component(
         }
     }
 
-    field(
-        res,
-        t!("Número de serie", "Serial number", "Número de série"),
-        &b.serial,
-        &a.serial,
-        reveal(&b.serial, &a.serial),
-        Severity::Critical,
-        "",
-    );
+    let same_serial = if cross {
+        identity::same_serial_across_os(b, a)
+    } else {
+        b.serial == a.serial
+    };
+    if !same_serial {
+        let portable =
+            !cross || (identity::serial_is_portable(b) && identity::serial_is_portable(a));
+        let (sev, note) = if portable {
+            (Severity::Critical, "")
+        } else {
+            (Severity::Warning, other_os_note())
+        };
+        field(
+            res,
+            t!("Número de serie", "Serial number", "Número de série"),
+            &b.serial,
+            &a.serial,
+            reveal(&b.serial, &a.serial),
+            sev,
+            note,
+        );
+    }
+
+    // Los IDs PCI identifican la pieza; su nombre sale de una base de datos
+    // del sistema (pci.ids, el controlador de Windows) que cambia al actualizar.
+    let pci = PciId::of(b).zip(PciId::of(a));
+    let same_pci = pci.as_ref().is_some_and(|(b, a)| b.same(a));
+    if let Some((bi, ai)) = pci.filter(|_| cross && !same_pci) {
+        res.change(
+            label_for("ids_pci"),
+            bi.text(),
+            ai.text(),
+            Severity::Critical,
+            "",
+        );
+    }
+    let only_name = same_pci || (cross && same_serial);
+    // La "versión" de la BIOS es su modelo: cambiarla es actualizarla, no
+    // cambiar una pieza (la placa se delata por su número de serie).
+    let name_rule = |bios_model: bool| {
+        if only_name {
+            (Severity::Info, renamed_note())
+        } else if cross && !identity::name_is_portable(b.kind) {
+            (Severity::Warning, other_os_note())
+        } else if bios_model {
+            detail_rule(Kind::Bios, "fecha")
+        } else {
+            (Severity::Critical, "")
+        }
+    };
+    let (sev, note) = name_rule(false);
     field(
         res,
         t!("Fabricante", "Manufacturer", "Fabricante"),
         &b.vendor,
         &a.vendor,
         reveal(&b.vendor, &a.vendor),
-        Severity::Critical,
-        "",
+        sev,
+        note,
     );
-    // La "versión" de la BIOS es su modelo: cambiarla es actualizarla, no
-    // cambiar una pieza (la placa se delata por su número de serie).
-    let (model_sev, model_note) = if b.kind == Kind::Bios {
-        detail_rule(Kind::Bios, "fecha")
-    } else {
-        (Severity::Critical, "")
-    };
+    let (sev, note) = name_rule(b.kind == Kind::Bios);
     field(
         res,
         t!("Modelo", "Model", "Modelo"),
         &b.model,
         &a.model,
         reveal(&b.model, &a.model),
-        model_sev,
-        model_note,
+        sev,
+        note,
     );
 
     if b.serial.is_empty()
         && a.serial.is_empty()
         && !matches!(b.kind, Kind::Bios | Kind::Cpu | Kind::Gpu)
     {
-        res.notes.push(
+        // Sin permisos no se sabe si la pieza no tiene número de serie o si
+        // simplemente no se pudo leer: se dice lo que se sabe.
+        let note = if before_elevated && after_elevated {
             t!(
                 "Esta pieza no informa número de serie: la comparación se basa en modelo y características.",
                 "This part does not report a serial number: the comparison relies on model and characteristics.",
                 "Esta peça não informa número de série: a comparação se baseia em modelo e características."
             )
-            .into(),
-        );
+        } else {
+            t!(
+                "No hay número de serie en ninguno de los dos escaneos (sin permisos de administrador suele no poder leerse): la comparación se basa en modelo y características.",
+                "Neither scan has a serial number (it usually cannot be read without administrator rights): the comparison relies on model and characteristics.",
+                "Nenhuma das varreduras tem número de série (sem permissões de administrador normalmente não dá para lê-lo): a comparação se baseia em modelo e características."
+            )
+        };
+        res.notes.push(note.into());
     }
 
     let keys: BTreeSet<&String> = b.details.keys().chain(a.details.keys()).collect();
     for k in keys {
-        let (sev, note) = detail_rule(b.kind, k);
+        if cross && !identity::detail_is_portable(k) {
+            continue;
+        }
+        let (sev, note) = if k == "subsistema" && same_pci {
+            (Severity::Info, renamed_note())
+        } else {
+            detail_rule(b.kind, k)
+        };
         let get = |c: &Component| c.details.get(k).cloned().unwrap_or_default();
         let (bv, av) = (get(b), get(a));
         if bv == av || measurement_noise(k, &bv, &av) {
+            continue;
+        }
+        if cross && identity::same_detail_across_os(k, &bv, &av) {
             continue;
         }
         let shown = plain(
@@ -678,7 +941,7 @@ fn compare_component(
         );
         // Un dato que el primer registro no tenía (lo agregó una versión más
         // nueva del programa) no indica un cambio de pieza: solo se informa.
-        if bv.is_empty() && before_elevated && !av.is_empty() {
+        if bv.is_empty() && before_elevated && !av.is_empty() && !cross {
             res.notes.push(tf!(
                 "{}: {} (el primer registro no tenía este dato; puede deberse a una versión distinta del programa)",
                 "{}: {} (the first record lacked this value; it may come from a different program version)",
@@ -689,11 +952,23 @@ fn compare_component(
             res.raise(Severity::Info);
             continue;
         }
+        let n = res.changes.len();
         field(res, label_for(k), &bv, &av, shown, sev, note);
+        if k == "capacidad_diseño" {
+            res.changes[n..].iter_mut().for_each(|c| c.volatile = true);
+        }
     }
 
+    // Windows guarda la hora local en el reloj del equipo y Linux la lee como
+    // UTC: al cambiar de sistema, la hora puede correrse hasta 14 horas.
+    let clock_slack = if cross { 16.0 } else { 2.0 };
+    let first_counter = res.changes.len();
     let keys: BTreeSet<&String> = b.counters.keys().chain(a.counters.keys()).collect();
     for k in keys {
+        // Windows cuenta arranques del motor y Linux encendidos: no es lo mismo.
+        if cross && k == COUNTER_POWER_CYCLES {
+            continue;
+        }
         let label = label_for(k);
         match (b.counters.get(k).copied(), a.counters.get(k).copied()) {
             (None, _) => {} // el contador no existía antes: no hay con qué comparar
@@ -721,7 +996,7 @@ fn compare_component(
             ),
             (Some(bv), Some(av))
                 if k == COUNTER_POWER_ON_HOURS
-                    && av.saturating_sub(bv) as f64 > elapsed_h.max(0.0) + 2.0 =>
+                    && av.saturating_sub(bv) as f64 > elapsed_h.max(0.0) + clock_slack =>
             {
                 let added = av.saturating_sub(bv);
                 let hours = format!("{:.0}", elapsed_h.max(0.0));
@@ -758,6 +1033,9 @@ fn compare_component(
             _ => {}
         }
     }
+    res.changes[first_counter..]
+        .iter_mut()
+        .for_each(|c| c.volatile = true);
 }
 
 /// Nombre legible de un campo de detalle o contador, en el idioma activo.
@@ -978,6 +1256,35 @@ mod tests {
     }
 
     #[test]
+    fn ram_unread_in_both_scans_is_never_unchanged() {
+        // Caso real: dos escaneos sin sudo. La RAM no aparece en ninguno y
+        // antes el resultado decía "sin cambios" sin haberla comparado.
+        let mut b = base();
+        b.elevated = false;
+        b.components.retain(|c| c.kind != Kind::Ram);
+        b.unread.push(Kind::Ram);
+        let a = later(&b, 2);
+        let r = compare(&b, &a);
+        let ram: Vec<_> = r.results.iter().filter(|x| x.kind == Kind::Ram).collect();
+        assert_eq!(ram.len(), 1);
+        assert_eq!(ram[0].status, Status::NotRead);
+        assert!(r.incomplete());
+        assert_eq!(r.severity, Severity::Warning);
+        assert!(r.verdict().contains("incompleta"));
+    }
+
+    #[test]
+    fn two_unprivileged_scans_are_incomplete() {
+        let mut b = base();
+        b.elevated = false;
+        let a = later(&b, 2);
+        let r = compare(&b, &a);
+        assert!(r.incomplete());
+        assert_eq!(r.severity, Severity::Warning);
+        assert!(r.verdict().contains("incompleta"));
+    }
+
+    #[test]
     fn battery_cycles_backwards_is_critical() {
         let b = base();
         let mut a = later(&b, 24);
@@ -1153,5 +1460,206 @@ mod tests {
         crate::i18n::with(crate::i18n::Lang::Pt, || {
             assert_eq!(r.verdict(), "Sem alterações de hardware");
         });
+    }
+
+    fn gpu(vendor: &str, model: &str, ids: &str) -> Component {
+        Component::new(Kind::Gpu, "0000:03:00.0")
+            .vendor(vendor)
+            .model(model)
+            .detail("ids_pci", ids)
+            .detail("subsistema", format!("{vendor} {model}"))
+    }
+
+    #[test]
+    fn renamed_gpu_with_same_pci_ids_is_info() {
+        // Actualizar la base de datos pci.ids cambia el nombre, no la tarjeta.
+        let ids = "1002:1636 sub 103c:8707";
+        let mut b = base();
+        b.components.push(gpu("AMD", "Device 1636", ids));
+        let mut a = later(&b, 24);
+        *get(&mut a, Kind::Gpu) = gpu("AMD/ATI", "Renoir", ids);
+        let r = compare(&b, &a);
+        assert_eq!(r.severity, Severity::Info, "{:#?}", r.results);
+        assert_eq!(r.verdict(), "Sin cambios de hardware");
+        assert!(r.alerts().is_empty());
+        // Otra tarjeta en la misma ranura sigue siendo un cambio crítico.
+        *get(&mut a, Kind::Gpu) = gpu("AMD/ATI", "Navi", "1002:7340 sub 103c:8707");
+        assert_eq!(compare(&b, &a).severity, Severity::Critical);
+        // Y una con el mismo chip pero de otro fabricante, también.
+        *get(&mut a, Kind::Gpu) = gpu("AMD/ATI", "Renoir", "1002:1636 sub 1043:8707");
+        assert_eq!(compare(&b, &a).severity, Severity::Critical);
+    }
+
+    #[test]
+    fn other_external_monitor_in_same_port_is_warning_without_alert() {
+        let b = base();
+        let mut a = later(&b, 1);
+        let m = a.components.iter_mut().find(|c| c.slot == "HDMI-1");
+        let m = m.unwrap();
+        m.vendor = "SAM".into();
+        m.serial = "OFICINA".into();
+        let r = compare(&b, &a);
+        assert_eq!(r.severity, Severity::Warning, "{:#?}", r.results);
+        assert!(r.alerts().is_empty());
+        // Un registro antiguo no marcaba la pantalla interna: su conector basta.
+        let mut b = base();
+        let lcd = b.components.iter_mut().find(|c| c.slot == "eDP-1").unwrap();
+        lcd.details.clear();
+        let mut a = later(&b, 1);
+        let lcd = a.components.iter_mut().find(|c| c.slot == "eDP-1").unwrap();
+        lcd.serial = "OTRA".into();
+        assert_eq!(compare(&b, &a).severity, Severity::Critical);
+    }
+
+    /// El mismo equipo visto desde Windows y desde Linux.
+    fn windows_and_linux() -> (Snapshot, Snapshot) {
+        let mut w = Snapshot::new("pc".into());
+        w.created = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+        w.elevated = true;
+        let mut l = later(&w, 24);
+        w.os = "windows/x86_64".into();
+        l.os = "linux/x86_64".into();
+        w.components = vec![
+            Component::new(Kind::Sistema, "")
+                .vendor("HP")
+                .serial("5CD1")
+                .detail("uuid", "ABCD-12"),
+            Component::new(Kind::Bios, "")
+                .vendor("Insyde")
+                .model("F.21")
+                .detail("fecha", "2022-01-10"),
+            Component::new(Kind::Ram, "BANK 0 / DIMM 0")
+                .vendor("Samsung")
+                .serial("AAA111")
+                .detail("tamaño", "8 GB")
+                .detail("velocidad", "3200"),
+            Component::new(Kind::Disco, "Disco 0")
+                .model("NVMe SSD 980")
+                .serial("0025_3844_11B0_1234.")
+                .detail("tamaño", "512 GB")
+                .counter(COUNTER_POWER_ON_HOURS, Some(1000))
+                .counter(COUNTER_POWER_CYCLES, Some(900)),
+            Component::new(
+                Kind::Gpu,
+                "PCI\\VEN_1002&DEV_1636&SUBSYS_8707103C&REV_C3\\4&1",
+            )
+            .vendor("Advanced Micro Devices, Inc.")
+            .model("AMD Radeon(TM) Graphics"),
+            Component::new(Kind::Bateria, "ACPI\\PNP0C0A\\0_0")
+                .vendor("HP")
+                .model("Primary")
+                .serial("SerialNumber"),
+        ];
+        l.components = vec![
+            Component::new(Kind::Sistema, "")
+                .vendor("HP")
+                .serial("5CD1")
+                .detail("sku", "2B1")
+                .detail("uuid", "abcd-12"),
+            Component::new(Kind::Bios, "")
+                .vendor("Insyde")
+                .model("F.21")
+                .detail("fecha", "01/10/2022"),
+            Component::new(Kind::Ram, "BANK 0 / DIMM 0")
+                .vendor("Samsung")
+                .serial("AAA111")
+                .detail("tamaño", "8192 MB")
+                .detail("velocidad", "3200 MT/s"),
+            Component::new(Kind::Disco, "nvme0n1")
+                .model("Samsung SSD 980")
+                .serial("S64DNX0R")
+                .detail("tamaño", "512 GB")
+                .detail("wwn", "eui.0025384411b01234")
+                .counter(COUNTER_POWER_ON_HOURS, Some(1010))
+                .counter(COUNTER_POWER_CYCLES, Some(300)),
+            gpu("AMD/ATI", "Renoir", "1002:1636 sub 103c:8707"),
+            Component::new(Kind::Bateria, "BAT0")
+                .vendor("Hewlett-Packard")
+                .model("Primary"),
+        ];
+        (w, l)
+    }
+
+    #[test]
+    fn same_computer_from_another_os_is_partial_not_critical() {
+        let (w, l) = windows_and_linux();
+        for (b, a) in [(w.clone(), l.clone()), (l, w)] {
+            let mut a = a;
+            a.created = b.created + Duration::hours(24);
+            get(&mut a, Kind::Disco)
+                .counters
+                .insert(COUNTER_POWER_ON_HOURS.into(), 1010);
+            let mut b = b;
+            get(&mut b, Kind::Disco)
+                .counters
+                .insert(COUNTER_POWER_ON_HOURS.into(), 1000);
+            let r = compare(&b, &a);
+            assert_eq!(r.severity, Severity::Warning, "{:#?}", r.results);
+            assert_eq!(r.count(Status::Missing) + r.count(Status::New), 0);
+            assert!(r.verdict().contains("parcial"), "{}", r.verdict());
+            assert!(r.notes[0].contains("sistemas operativos distintos"));
+        }
+    }
+
+    #[test]
+    fn real_swaps_are_still_critical_from_another_os() {
+        type Edit = fn(&mut Snapshot);
+        let edits: [(&str, Edit); 6] = [
+            ("serie de RAM", |l| get(l, Kind::Ram).serial = "ZZZ".into()),
+            ("falta la RAM", |l| {
+                l.components.retain(|c| c.kind != Kind::Ram)
+            }),
+            ("serie del equipo", |l| {
+                get(l, Kind::Sistema).serial = "OTRO".into()
+            }),
+            ("tamaño del disco", |l| {
+                let d = get(l, Kind::Disco);
+                d.details.insert("tamaño".into(), "256 GB".into());
+            }),
+            ("horas que retroceden", |l| hours(l, 40)),
+            ("otra GPU", |l| {
+                *get(l, Kind::Gpu) = gpu("NVIDIA", "TU117", "10de:1f91 sub 103c:8707")
+            }),
+        ];
+        for (name, edit) in edits {
+            let (w, mut l) = windows_and_linux();
+            edit(&mut l);
+            assert_eq!(compare(&w, &l).severity, Severity::Critical, "{name}");
+        }
+    }
+
+    #[test]
+    fn go_era_macos_name_is_the_same_os() {
+        let mut b = base();
+        b.os = "darwin/arm64".into();
+        let mut a = later(&b, 1);
+        a.os = "macos/aarch64".into();
+        assert!(!compare(&b, &a).different_os());
+    }
+
+    #[test]
+    fn replacement_notes_are_bounded() {
+        let mk = |prefix: &str| {
+            let mut s = base();
+            s.components = (0..crate::model::MAX_COMPONENTS)
+                .map(|i| {
+                    Component::new(Kind::Ram, format!("{prefix}{i}"))
+                        .model("m".repeat(500))
+                        .serial(format!("{prefix}{i}"))
+                })
+                .collect();
+            s
+        };
+        let r = compare(&mk("a"), &mk("b"));
+        let bytes: usize = r
+            .results
+            .iter()
+            .flat_map(|x| &x.notes)
+            .map(String::len)
+            .sum();
+        assert!(bytes < 4 * 1024 * 1024, "{bytes}");
+        assert!(r.results.iter().all(|x| x.replacement
+            && x.severity == Severity::Critical
+            && x.notes.last().unwrap().contains("508 más")));
     }
 }

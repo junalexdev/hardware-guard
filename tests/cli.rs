@@ -160,3 +160,95 @@ fn bad_input_is_rejected_cleanly() {
         assert_eq!(o.status.code(), Some(1));
     }
 }
+
+#[test]
+fn errors_speak_the_users_language() {
+    let stderr = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    // Errores de clap traducidos, con sugerencia.
+    let o = run(&["escaner"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("comando desconocido"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("escanear"));
+    // Errores del sistema operativo traducidos.
+    let o = run(&["verificar", "/no/existe.json"]);
+    assert!(
+        stderr(&o).contains("el archivo no existe"),
+        "{}",
+        stderr(&o)
+    );
+    let o = run(&["--idioma", "pt", "verificar", "/no/existe.json"]);
+    assert!(
+        stderr(&o).contains("o arquivo não existe"),
+        "{}",
+        stderr(&o)
+    );
+    // También al guardar: la carpeta de salida es en realidad un archivo.
+    let dir = temp_dir("salida");
+    let file = dir.join("archivo");
+    std::fs::write(&file, "x").unwrap();
+    let o = run(&["escanear", "--salida", file.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    let e = stderr(&o);
+    assert!(e.contains("no se pudo crear la carpeta"), "{e}");
+    assert!(!e.contains("os error"), "{e}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    // Ayuda sin textos de clap en inglés.
+    let help = stdout(&run(&["--help"]));
+    assert!(help.contains("Uso:") && help.contains("Opciones:") && !help.contains("Print help"));
+}
+
+/// Ejecuta `iniciar.sh` con un `sudo` y un programa de mentira. Devuelve la
+/// salida y las veces que se ejecutó el programa.
+#[cfg(target_os = "linux")]
+fn launcher(name: &str, sudo_works: bool, program_exit: i32) -> (Output, usize) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir(name);
+    let script = |path: PathBuf, body: String| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    for arch in ["amd64", "arm64"] {
+        script(
+            dir.join(format!("dist/hardware-guard-linux-{arch}")),
+            format!("echo EJECUTADO \"$@\"; exit {program_exit}"),
+        );
+    }
+    script(
+        dir.join("bin/sudo"),
+        if sudo_works {
+            "[ \"$1\" = -v ] && exit 0\nshift; exec \"$@\"".into()
+        } else {
+            "exit 1".into()
+        },
+    );
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("iniciar.sh");
+    std::fs::copy(source, dir.join("iniciar.sh")).unwrap();
+    let path = format!(
+        "{}:{}",
+        dir.join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let o = Command::new("bash")
+        .arg(dir.join("iniciar.sh"))
+        .args(["comparar", "antes.json"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let runs = stdout(&o).matches("EJECUTADO comparar antes.json").count();
+    (o, runs)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn launcher_keeps_the_critical_exit_code() {
+    // Código 3 = cambios críticos: no es un fallo de permisos.
+    let (o, runs) = launcher("lanzador", true, 3);
+    assert_eq!((o.status.code(), runs), (Some(3), 1), "{}", stdout(&o));
+    assert!(!stdout(&o).contains("datos limitados"));
+    // Sin permisos: se ejecuta una vez, con datos limitados.
+    let (o, runs) = launcher("lanzador-sin-sudo", false, 0);
+    assert_eq!((o.status.code(), runs), (Some(0), 1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("datos limitados"));
+}

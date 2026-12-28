@@ -16,7 +16,7 @@ use crate::i18n::{self, display_value};
 use crate::model::{Component, Snapshot, TOOL_NAME, TOOL_VERSION};
 use crate::snapshot::{self, Loaded};
 use crate::{t, tf};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Context, Result};
 use chrono::FixedOffset;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -387,7 +387,7 @@ fn comparison_body(d: &ComparisonData, ev: &Evaluated, off: FixedOffset, payload
             res.severity.css(),
             esc(&res.title),
             res.status.label(),
-            esc(&format!("{} {}", c.vendor, c.model))
+            esc(&c.display_name())
         );
         if !res.changes.is_empty() {
             let _ = write!(
@@ -504,13 +504,13 @@ pub fn verify(html: &str, user_code: Option<&str>) -> Result<Verification> {
 
 /// Guarda el reporte, sin sobrescribir ni seguir enlaces.
 pub fn save(dir: &Path, stem: &str, html: &str) -> Result<std::path::PathBuf> {
-    crate::util::create_unique(dir, stem, "html", html.as_bytes()).map_err(|e| {
+    crate::util::create_unique(dir, stem, "html", html.as_bytes()).with_context(|| {
         let d = crate::util::show_path(dir);
-        anyhow!(tf!(
-            "no se pudo guardar el reporte en {d}: {e}",
-            "could not save the report to {d}: {e}",
-            "não foi possível salvar o relatório em {d}: {e}"
-        ))
+        tf!(
+            "no se pudo guardar el reporte en {d}",
+            "could not save the report to {d}",
+            "não foi possível salvar o relatório em {d}"
+        )
     })
 }
 

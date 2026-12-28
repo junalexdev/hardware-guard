@@ -1,6 +1,6 @@
-# Auditoría de seguridad — Hardware Guard 0.3.0
+# Auditoría de seguridad — Hardware Guard 0.3.2
 
-Fecha: 2026-12-21. Revisión del código completo (versiones 0.2 y 0.3), pruebas de
+Fecha: 2026-12-21, ampliada el 2026-12-27. Revisión del código completo (versiones 0.2 y 0.3), pruebas de
 ataques simulados y prueba real en un HP 15 con Ubuntu.
 
 ## Modelo de amenaza
@@ -59,8 +59,24 @@ permite en condiciones particulares; **Baja** = robustez o defensa en profundida
 | 18 | Veracidad | La capacidad de diseño de la batería varía unas décimas entre lecturas en Linux (encontrado en la prueba real). | Corregido (0.3): tolerancia del 3 % |
 | 19 | Veracidad | Un dato que el registro antiguo no tenía (agregado por una versión más nueva) aparecía como cambio (encontrado en la prueba real). | Corregido (0.3): se informa sin subir la gravedad |
 | 20 | Veracidad | Un cambio de controlador (software) se reportaba como aviso de hardware. | Corregido (0.3): informativo |
+| 21 | Veracidad | Con dos escaneos sin sudo, la RAM no se leyó en ninguno y el veredicto era "sin cambios" (análisis QA, 0.3.1). | Corregido (0.3.1): fila "no se pudo comparar" y veredicto "incompleta" |
+| 22 | Veracidad | Sin permisos, se afirmaba que la placa "no informa número de serie" cuando no se pudo leer. | Corregido (0.3.1): el texto dice lo que se sabe |
+| 23 | Baja | Mensajes de error del sistema y de clap en inglés en la interfaz en español y portugués. | Corregido (0.3.1) |
+| 24 | Baja | Un error de 1 carácter al escribir el código se presentaba solo como "registro reemplazado". | Corregido (0.3.1): pista para revisar la foto (sin debilitar la verificación) |
+| 25 | Media | Vigilancia: aceptar cambios sin internet perdía el aviso y borraba los pendientes, y reinstalar cambiaba el registro base y el canal sin avisar al anterior. | Corregido (0.3.2): los avisos quedan pendientes y la reinstalación avisa al canal anterior |
+| 26 | Media | Vigilancia: el estado se guardaba después de los reintentos; apagar el equipo sin internet perdía el aviso. | Corregido (0.3.2): se guarda antes de enviar, con una espera total de 10 minutos |
+| 27 | Media | Una redirección (HTTP 3xx) del servidor de avisos contaba como aviso entregado. | Corregido (0.3.2): solo se acepta 2xx |
+| 28 | Veracidad | Comparar entre Windows y Linux daba siempre cambios críticos. | Corregido (0.3.2): "comparación parcial" con lo que ambos informan igual |
+| 29 | Veracidad | Un nombre nuevo en `pci.ids` para la misma tarjeta era un cambio crítico. | Corregido (0.3.2): deciden los IDs PCI |
+| 30 | Veracidad | Otro monitor externo en el mismo puerto era un cambio crítico. | Corregido (0.3.2): aviso, sin alerta |
+| 31 | Baja | Vigilancia: el mismo problema se avisaba en cada revisión si subían las horas del disco o con el aviso diario activado. | Corregido (0.3.2) |
+| 32 | Baja | `iniciar.sh` confundía el código de salida 3 con un fallo de permisos y repetía el programa sin sudo. | Corregido (0.3.2) |
+| 33 | Baja | Dos registros fabricados al límite de 512 piezas generaban unos 800 MB de notas de "posible reemplazo". | Corregido (0.3.2): 4 candidatos por pieza |
+| 34 | Baja | Los errores del sistema al guardar archivos y los de registros dañados salían en inglés. | Corregido (0.3.2) |
+| 35 | Baja | Las notas de reemplazo mostraban el número de serie sin revelar letras parecidas (ver el 11) y repetían el fabricante. | Corregido (0.3.2) |
+| 36 | Veracidad | Linux: una tarjeta SD en un lector integrado podía registrarse como disco interno. | Corregido (0.3.2): se reconoce por su tipo en `/sys`; falta probarlo con un lector real |
 
-**Total: 20 hallazgos** (5 altos, 6 medios, 5 bajos, 4 de veracidad). Todos corregidos
+**Total: 36 hallazgos** (5 altos, 9 medios, 12 bajos, 10 de veracidad). Todos corregidos
 o mitigados; ninguno conocido queda abierto.
 
 ## Riesgos aceptados (límites que ningún programa puede eliminar)
@@ -77,7 +93,7 @@ o mitigados; ninguno conocido queda abierto.
 ## Cómo repetir las pruebas
 
 ```bash
-cargo test                    # 99 pruebas: unitarias, de seguridad y de punta a punta
+cargo test                    # 126 pruebas: unitarias, de seguridad y de punta a punta
 cargo test --test seguridad   # solo los ataques simulados
 cargo clippy --all-targets -- -D warnings
 cargo install cargo-audit && cargo audit

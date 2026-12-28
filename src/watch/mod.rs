@@ -8,7 +8,11 @@
 //!   código guardado en la configuración (si alguien lo cambia, llega un aviso).
 //! - Cada aviso incluye el código del registro base: si cambia sin que tú
 //!   hayas aceptado cambios, alguien manipuló la vigilancia.
-//! - Aceptar cambios y desinstalar también envían un aviso.
+//! - Aceptar cambios, reinstalar y desinstalar también envían un aviso. Los dos
+//!   primeros quedan guardados si no hay internet y salen en la siguiente
+//!   revisión; al reinstalar, el aviso va al canal que había antes.
+//! - Todo aviso se guarda en el disco antes de enviarlo: apagar el equipo
+//!   mientras se reintenta no lo pierde.
 //! - El aviso diario opcional ("latido") delata que alguien apagó la
 //!   vigilancia: si deja de llegar, algo pasa.
 //!
@@ -27,15 +31,18 @@ use crate::model::Snapshot;
 use crate::report::terminal::local;
 use crate::{collector, snapshot, t, tf};
 use anyhow::{bail, Context, Result};
-use config::{Config, Ntfy, Paths, State, Telegram};
+use config::{Config, Ntfy, OldChannelAlert, Paths, State, Telegram};
 use notify::Message;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Cuánto se reintenta enviar un aviso al arrancar, esperando la red.
+/// Cuánto se reintenta en total al arrancar, esperando la red (para todos los
+/// avisos juntos: Windows corta la tarea a los 30 minutos).
 const BOOT_RETRY: Duration = Duration::from_secs(10 * 60);
 /// Avisos sin enviar que se guardan para la próxima revisión.
 const MAX_PENDING: usize = 20;
+/// Días que se intenta avisar al canal anterior a una reinstalación.
+const OLD_CHANNEL_DAYS: i64 = 30;
 /// Cada cuánto se envía el aviso diario de "todo bien" (un poco menos de 24 h,
 /// para que no se salte un día por unos minutos de diferencia).
 const HEARTBEAT_EVERY: chrono::TimeDelta = chrono::TimeDelta::hours(20);
@@ -112,13 +119,15 @@ fn describe(r: &ComponentResult) -> String {
 }
 
 /// Huella de los hallazgos (incluye los valores, que no se envían): sirve para
-/// no repetir el mismo aviso en cada revisión.
+/// no repetir el mismo aviso en cada revisión. Las horas de uso y los ciclos
+/// siguen subiendo aunque el problema sea el mismo: su valor nuevo no cuenta.
 fn fingerprint(alerts: &[&ComponentResult], extra: &[String]) -> String {
     let mut h = Sha256::new();
     for r in alerts {
         h.update(format!("{:?}|{}|{:?}|", r.kind, r.slot, r.status));
         for c in &r.changes {
-            h.update(format!("{}={}>{};", c.field, c.before, c.after));
+            let after = if c.volatile { "*" } else { &c.after };
+            h.update(format!("{}={}>{after};", c.field, c.before));
         }
     }
     for e in extra {
@@ -229,10 +238,114 @@ pub fn run() -> Result<bool> {
     require_admin()?;
     let p = Paths::system();
     let cfg = config::load_config(&p)?;
-    i18n::with(cfg.idioma, || run_with(&p, &cfg))
+    i18n::with(cfg.idioma, || run_with(&p, &cfg, BOOT_RETRY))
 }
 
-fn run_with(p: &Paths, cfg: &Config) -> Result<bool> {
+/// Agrega un aviso a la lista de pendientes. Si está llena, descarta el más
+/// antiguo entre los menos importantes: uno urgente no se pierde por uno de
+/// "todo bien".
+fn queue(st: &mut State, m: Message) {
+    st.pendientes.push(m);
+    while st.pendientes.len() > MAX_PENDING {
+        let least = (0..st.pendientes.len())
+            .min_by_key(|&i| st.pendientes[i].prioridad)
+            .unwrap_or(0);
+        st.pendientes.remove(least);
+    }
+}
+
+/// Envía los avisos pendientes, primero los del canal anterior, y quita cada
+/// uno del estado en cuanto se entrega. `max_wait` es la espera total. El
+/// estado se vuelve a leer en cada paso porque `aceptar` puede ejecutarse
+/// mientras una revisión espera la red. Devuelve si no quedó ninguno.
+fn deliver(p: &Paths, cfg: &Config, max_wait: Duration) -> Result<bool> {
+    let start = Instant::now();
+    let st = config::load_state(p);
+    let too_old = |a: &OldChannelAlert| {
+        chrono::Utc::now().signed_duration_since(a.desde).num_days() >= OLD_CHANNEL_DAYS
+    };
+    let old = st.canal_anterior.into_iter().map(|a| {
+        let channel = Config {
+            ntfy: a.ntfy.clone(),
+            telegram: a.telegram.clone(),
+            ..cfg.clone()
+        };
+        // Un canal muerto no debe retrasar los avisos del actual: un intento.
+        (channel, a.mensaje.clone(), Some(a))
+    });
+    let current = st.pendientes.into_iter().map(|m| (cfg.clone(), m, None));
+    let mut failures = 0;
+    for (channel, m, old) in old.chain(current) {
+        let wait = if old.is_some() {
+            Duration::ZERO
+        } else {
+            max_wait.saturating_sub(start.elapsed())
+        };
+        let sent = channel
+            .validate()
+            .and_then(|_| notify::send_with_retry(&channel, &m, wait));
+        let done = match sent {
+            Ok(warnings) => {
+                for w in warnings {
+                    eprintln!(
+                        "{}",
+                        tf!(
+                            "Aviso enviado, pero un canal falló: {w}",
+                            "Alert sent, but one channel failed: {w}",
+                            "Aviso enviado, mas um canal falhou: {w}"
+                        )
+                    );
+                }
+                let title = &m.titulo;
+                println!(
+                    "{}",
+                    tf!(
+                        "Aviso enviado: {title}",
+                        "Alert sent: {title}",
+                        "Aviso enviado: {title}"
+                    )
+                );
+                true
+            }
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    tf!(
+                        "No se pudo enviar el aviso, se reintentará en la próxima revisión: {e:#}",
+                        "The alert could not be sent; it will be retried at the next check: {e:#}",
+                        "Não foi possível enviar o aviso; será tentado de novo na próxima revisão: {e:#}"
+                    )
+                );
+                old.as_ref().is_some_and(too_old)
+            }
+        };
+        if done {
+            let mut st = config::load_state(p);
+            match &old {
+                Some(a) => remove_first(&mut st.canal_anterior, a),
+                None => remove_first(&mut st.pendientes, &m),
+            }
+            config::save_state(p, &st)?;
+        } else if old.is_none() {
+            failures += 1;
+            // Un fallo suelto puede ser de ese aviso; dos seguidos, que no hay
+            // red: el resto queda para la próxima revisión.
+            if failures == 2 {
+                break;
+            }
+        }
+    }
+    let st = config::load_state(p);
+    Ok(st.pendientes.is_empty() && st.canal_anterior.is_empty())
+}
+
+fn remove_first<T: PartialEq>(v: &mut Vec<T>, x: &T) {
+    if let Some(i) = v.iter().position(|y| y == x) {
+        v.remove(i);
+    }
+}
+
+fn run_with(p: &Paths, cfg: &Config, max_wait: Duration) -> Result<bool> {
     let mut st = config::load_state(p);
 
     let mut integrity_problems = Vec::new();
@@ -250,7 +363,7 @@ fn run_with(p: &Paths, cfg: &Config) -> Result<bool> {
             Some(l.snapshot)
         }
         Err(e) => {
-            let e = crate::util::clean_text(&format!("{e:#}"));
+            let e = crate::util::describe_error(&e);
             integrity_problems.push(tf!(
                 "No se pudo leer el registro base: {e}",
                 "The base record could not be read: {e}",
@@ -279,56 +392,95 @@ fn run_with(p: &Paths, cfg: &Config) -> Result<bool> {
         && st
             .ultimo_latido
             .map_or(true, |t| now_t.signed_duration_since(t) >= HEARTBEAT_EVERY);
-    let mut to_send = std::mem::take(&mut st.pendientes);
     if (problems && changed) || back_to_normal || cfg.avisar_siempre || heartbeat_due {
-        to_send.push(msg.clone());
-        if !problems {
-            st.ultimo_latido = Some(now_t);
-        }
+        queue(&mut st, msg.clone());
+        // Cualquier aviso demuestra que la vigilancia sigue activa: con un
+        // problema sin resolver, el aviso diario lo recuerda una vez al día.
+        st.ultimo_latido = Some(now_t);
     }
     st.huella_aviso = if problems { print } else { String::new() };
 
-    for m in to_send {
-        match notify::send_with_retry(cfg, &m, BOOT_RETRY) {
-            Ok(warnings) => {
-                for w in warnings {
-                    eprintln!(
-                        "{}",
-                        tf!(
-                            "Aviso enviado, pero un canal falló: {w}",
-                            "Alert sent, but one channel failed: {w}",
-                            "Aviso enviado, mas um canal falhou: {w}"
-                        )
-                    );
-                }
-                let title = &m.titulo;
-                println!(
-                    "{}",
-                    tf!(
-                        "Aviso enviado: {title}",
-                        "Alert sent: {title}",
-                        "Aviso enviado: {title}"
-                    )
-                );
-            }
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    tf!(
-                        "No se pudo enviar el aviso, se reintentará en la próxima revisión: {e:#}",
-                        "The alert could not be sent; it will be retried at the next check: {e:#}",
-                        "Não foi possível enviar o aviso; será tentado de novo na próxima revisão: {e:#}"
-                    )
-                );
-                if st.pendientes.len() < MAX_PENDING {
-                    st.pendientes.push(m);
-                }
-            }
+    // Primero al disco y después a la red: si apagan el equipo mientras se
+    // reintenta, el aviso sale en la próxima revisión.
+    if let Err(e) = config::save_state(p, &st) {
+        // Sin disco no hay reintentos posibles, pero el aviso debe salir.
+        for m in &st.pendientes {
+            let _ = notify::send(cfg, m);
         }
+        return Err(e);
     }
-    config::save_state(p, &st)?;
+    deliver(p, cfg, max_wait)?;
     println!("{}", msg.titulo);
     Ok(problems)
+}
+
+/// Configuración y estado de una vigilancia ya instalada, si los hay.
+fn previous_install(p: &Paths) -> Option<(Config, State)> {
+    if !p.config().exists() {
+        return None;
+    }
+    match config::load_config(p) {
+        Ok(c) => Some((c, config::load_state(p))),
+        Err(e) => {
+            let e = crate::util::describe_error(&e);
+            eprintln!(
+                "{}",
+                tf!(
+                    "No se pudo leer la configuración anterior, así que no se avisará a su canal: {e}",
+                    "The previous configuration could not be read, so its channel will not be told: {e}",
+                    "Não foi possível ler a configuração anterior, então o canal dela não será avisado: {e}"
+                )
+            );
+            None
+        }
+    }
+}
+
+/// Estado inicial al reinstalar. Reinstalar cambia el registro base y el
+/// canal: igual que al aceptar o desinstalar, se avisa a quien recibía los
+/// avisos, junto con los que aún no le habían llegado.
+fn reinstall_state(old: &Config, st: State, new: &Config, snap: &Snapshot) -> State {
+    let msg = i18n::with(old.idioma, || {
+        let (equipo, old_code) = (&old.equipo, &old.codigo_base);
+        Message {
+            titulo: tf!(
+                "Vigilancia REINSTALADA en {equipo}",
+                "Watch mode REINSTALLED on {equipo}",
+                "Vigilância REINSTALADA em {equipo}"
+            ),
+            texto: format!(
+                "{}{}",
+                tf!(
+                    "Se volvió a instalar el modo vigilancia: hay un registro base nuevo (antes: {old_code}) y los avisos pueden llegar ahora a otro canal.\nSi no fuiste tú, alguien con permisos de administrador modificó la vigilancia.",
+                    "Watch mode was installed again: there is a new base record (before: {old_code}) and alerts may now go to another channel.\nIf it was not you, someone with administrator rights modified watch mode.",
+                    "O modo vigilância foi instalado de novo: há um novo registro base (antes: {old_code}) e os avisos podem ir agora para outro canal.\nSe não foi você, alguém com permissões de administrador modificou a vigilância."
+                ),
+                footer(new, Some(snap))
+            ),
+            prioridad: 5,
+            etiquetas: vec!["arrows_counterclockwise".into()],
+        }
+    });
+    let desde = chrono::Utc::now();
+    let mut canal_anterior = st.canal_anterior;
+    canal_anterior.extend(
+        st.pendientes
+            .into_iter()
+            .chain([msg])
+            .map(|mensaje| OldChannelAlert {
+                ntfy: old.ntfy.clone(),
+                telegram: old.telegram.clone(),
+                desde,
+                mensaje,
+            }),
+    );
+    // Se conservan los más recientes, entre ellos el de esta reinstalación.
+    let extra = canal_anterior.len().saturating_sub(MAX_PENDING);
+    canal_anterior.drain(..extra);
+    State {
+        canal_anterior,
+        ..State::default()
+    }
 }
 
 /// Instala la vigilancia: copia el programa, crea el registro base, programa
@@ -345,6 +497,7 @@ pub fn install(ch: Channels) -> Result<String> {
             "Copiando o programa para {exe} ..."
         )
     );
+    let previous = previous_install(&p);
     service::install_binary(&p)?;
     service::create_private_dir(&p)?;
 
@@ -377,8 +530,23 @@ pub fn install(ch: Channels) -> Result<String> {
         ntfy: ch.ntfy,
         telegram: ch.telegram,
     };
+    // El aviso de la reinstalación queda guardado antes de cambiar el canal.
+    if let Some((old_cfg, old_state)) = previous {
+        config::save_state(&p, &reinstall_state(&old_cfg, old_state, &cfg, &snap))?;
+    } else {
+        config::save_state(&p, &State::default())?;
+    }
     config::save_config(&p, &cfg)?;
-    config::save_state(&p, &State::default())?;
+    if !deliver(&p, &cfg, Duration::ZERO)? {
+        eprintln!(
+            "{}",
+            t!(
+                "El canal de avisos anterior no respondió: se le avisará de esta reinstalación en las próximas revisiones.",
+                "The previous alert channel did not respond: it will be told about this reinstallation at the next checks.",
+                "O canal de avisos anterior não respondeu: ele será avisado desta reinstalação nas próximas revisões."
+            )
+        );
+    }
 
     println!(
         "{}",
@@ -438,42 +606,44 @@ pub fn install(ch: Channels) -> Result<String> {
 pub fn accept() -> Result<String> {
     require_admin()?;
     let p = Paths::system();
-    let mut cfg = config::load_config(&p)?;
-    i18n::with(cfg.idioma, || {
-        let old = snapshot::load(&p.base()).ok().map(|l| l.snapshot);
-        let snap = collector::collect()?;
-        let summary: Vec<String> = old
-            .as_ref()
-            .map(|o| {
-                compare::compare(o, &snap)
-                    .alerts()
-                    .into_iter()
-                    .map(describe)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (data, code) = snapshot::seal(&snap)?;
-        crate::util::write_private(&p.base(), data.as_bytes())?;
-        let old_code = std::mem::replace(&mut cfg.codigo_base, code.clone());
-        config::save_config(&p, &cfg)?;
-        config::save_state(&p, &State::default())?;
-        let changes = if summary.is_empty() {
-            t!(
-                "No había diferencias con el registro anterior.",
-                "There were no differences with the previous record.",
-                "Não havia diferenças com o registro anterior."
-            )
-            .to_string()
-        } else {
-            let list = summary.join("\n");
-            tf!(
-                "Cambios aceptados:\n{list}",
-                "Accepted changes:\n{list}",
-                "Mudanças aceitas:\n{list}"
-            )
-        };
-        let equipo = &cfg.equipo;
-        let msg = Message {
+    let cfg = config::load_config(&p)?;
+    i18n::with(cfg.idioma, || accept_with(&p, cfg.clone()))
+}
+
+fn accept_with(p: &Paths, mut cfg: Config) -> Result<String> {
+    let old = snapshot::load(&p.base()).ok().map(|l| l.snapshot);
+    let snap = collector::collect()?;
+    let summary: Vec<String> = old
+        .as_ref()
+        .map(|o| {
+            compare::compare(o, &snap)
+                .alerts()
+                .into_iter()
+                .map(describe)
+                .collect()
+        })
+        .unwrap_or_default();
+    let (data, code) = snapshot::seal(&snap)?;
+    crate::util::write_private(&p.base(), data.as_bytes())?;
+    let old_code = std::mem::replace(&mut cfg.codigo_base, code.clone());
+    config::save_config(p, &cfg)?;
+    let changes = if summary.is_empty() {
+        t!(
+            "No había diferencias con el registro anterior.",
+            "There were no differences with the previous record.",
+            "Não havia diferenças com o registro anterior."
+        )
+        .to_string()
+    } else {
+        let list = summary.join("\n");
+        tf!(
+            "Cambios aceptados:\n{list}",
+            "Accepted changes:\n{list}",
+            "Mudanças aceitas:\n{list}"
+        )
+    };
+    let equipo = &cfg.equipo;
+    let msg = Message {
             titulo: tf!(
                 "Nuevo registro base en {equipo}",
                 "New base record on {equipo}",
@@ -491,18 +661,18 @@ pub fn accept() -> Result<String> {
             prioridad: 4,
             etiquetas: vec!["arrows_counterclockwise".into()],
         };
-        if let Err(e) = notify::send(&cfg, &msg) {
-            eprintln!(
-                "{}",
-                tf!(
-                    "No se pudo enviar el aviso: {e:#}",
-                    "The alert could not be sent: {e:#}",
-                    "Não foi possível enviar o aviso: {e:#}"
-                )
-            );
-        }
-        Ok(code)
-    })
+    // Se conservan los avisos que aún no salieron: sin internet, aceptar
+    // los cambios no debe borrar la noticia de que los hubo.
+    let old_state = config::load_state(p);
+    let mut st = State {
+        pendientes: old_state.pendientes,
+        canal_anterior: old_state.canal_anterior,
+        ..State::default()
+    };
+    queue(&mut st, msg);
+    config::save_state(p, &st)?;
+    deliver(p, &cfg, Duration::ZERO)?;
+    Ok(code)
 }
 
 /// Envía un aviso de prueba.
@@ -728,8 +898,8 @@ pub fn status() -> Result<String> {
             None => t!("todavía ninguna", "none yet", "nenhuma ainda").into(),
         },
     ));
-    if !st.pendientes.is_empty() {
-        let n = st.pendientes.len();
+    let n = st.pendientes.len() + st.canal_anterior.len();
+    if n > 0 {
         rows.push((
             t!("Avisos pendientes", "Pending alerts", "Avisos pendentes"),
             tf!("{n} (sin conexión)", "{n} (offline)", "{n} (sem conexão)"),
@@ -883,5 +1053,246 @@ mod tests {
         assert!(problems);
         assert_eq!(m.prioridad, 5);
         assert!(m.texto.contains("QEMU"));
+    }
+
+    /// Servidor ntfy de mentira: guarda los títulos recibidos.
+    fn ntfy_server() -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                // El cuerpo es un JSON completo: se lee hasta poder interpretarlo.
+                let body: serde_json::Value = loop {
+                    let n = s.read(&mut chunk).unwrap();
+                    assert!(n > 0, "petición incompleta");
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string());
+                    if let Some(v) = body.and_then(|b| serde_json::from_str(&b).ok()) {
+                        break v;
+                    }
+                };
+                let title = body["title"].as_str().unwrap().to_string();
+                if tx.send(title).is_err() {
+                    return;
+                }
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+            }
+        });
+        (url, rx)
+    }
+
+    /// Dirección local donde nadie escucha: equivale a no tener internet.
+    const OFFLINE: &str = "http://127.0.0.1:9";
+
+    fn channel(url: &str) -> Option<Ntfy> {
+        Some(Ntfy {
+            servidor: url.into(),
+            ..cfg().ntfy.unwrap()
+        })
+    }
+
+    fn message(title: &str, priority: u8) -> Message {
+        Message {
+            titulo: title.into(),
+            texto: "x".into(),
+            prioridad: priority,
+            etiquetas: vec![],
+        }
+    }
+
+    /// Carpeta de vigilancia temporal; se borra al terminar.
+    struct Dir(Paths);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0.dir);
+        }
+    }
+
+    /// Vigilancia instalada cuyo registro base tiene un disco que este equipo
+    /// no tiene: cada revisión encuentra el mismo problema.
+    fn installed(name: &str, url: &str) -> (Dir, Config) {
+        let dir = std::env::temp_dir().join(format!("hg-watch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let p = Paths {
+            exe: dir.join("hardware-guard"),
+            dir,
+        };
+        let mut base = Snapshot::new("pc".into());
+        base.elevated = true;
+        base.add(
+            Component::new(Kind::Disco, "disco-robado")
+                .model("SSD")
+                .serial("ROBADO1"),
+        );
+        let (data, code) = snapshot::seal(&base).unwrap();
+        crate::util::write_private(&p.base(), data.as_bytes()).unwrap();
+        let mut c = cfg();
+        c.codigo_base = code;
+        c.ntfy = channel(url);
+        config::save_config(&p, &c).unwrap();
+        (Dir(p), c)
+    }
+
+    #[test]
+    fn growing_counters_do_not_repeat_the_alert() {
+        use crate::model::COUNTER_POWER_ON_HOURS;
+        let disk = |serial: &str, hours: i64, elapsed: i64| {
+            let mut s = Snapshot::new("pc".into());
+            s.created = snap().created + chrono::Duration::hours(elapsed);
+            s.elevated = true;
+            s.add(
+                Component::new(Kind::Disco, "sda")
+                    .serial(serial)
+                    .counter(COUNTER_POWER_ON_HOURS, Some(hours)),
+            );
+            s
+        };
+        let b = disk("AAA1", 5000, 0);
+        let print = |serial, hours, elapsed| {
+            let rep = compare::compare(&b, &disk(serial, hours, elapsed));
+            build_message(&cfg(), Some(&b), Some(&rep), &[]).1
+        };
+        assert_eq!(print("BBB2", 100, 24), print("BBB2", 106, 30));
+        // Otro disco distinto sí es un problema nuevo.
+        assert_ne!(print("BBB2", 100, 24), print("CCC3", 100, 24));
+    }
+
+    #[test]
+    fn daily_alert_does_not_repeat_the_problem_at_every_check() {
+        let (url, rx) = ntfy_server();
+        let (d, mut c) = installed("latido", &url);
+        c.latido_diario = true;
+        for _ in 0..3 {
+            assert!(run_with(&d.0, &c, Duration::ZERO).unwrap());
+        }
+        assert_eq!(rx.try_iter().count(), 1);
+        // Al día siguiente lo recuerda una vez.
+        let mut st = config::load_state(&d.0);
+        st.ultimo_latido = Some(chrono::Utc::now() - chrono::TimeDelta::hours(21));
+        config::save_state(&d.0, &st).unwrap();
+        for _ in 0..2 {
+            run_with(&d.0, &c, Duration::ZERO).unwrap();
+        }
+        assert_eq!(rx.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn alert_is_on_disk_while_it_is_being_sent() {
+        // El "servidor" mira el estado guardado en el momento de recibir el
+        // aviso: si apagaran el equipo justo ahí, no se perdería.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let (d, c) = installed("disco", &url);
+        let state = d.0.state();
+        let h = std::thread::spawn(move || {
+            let _conn = l.accept().unwrap(); // corta sin responder
+            std::fs::read_to_string(state).unwrap()
+        });
+        run_with(&d.0, &c, Duration::ZERO).unwrap();
+        let during: State = serde_json::from_str(&h.join().unwrap()).unwrap();
+        assert_eq!(during.pendientes.len(), 1);
+        assert!(!during.huella_aviso.is_empty());
+        assert_eq!(config::load_state(&d.0).pendientes.len(), 1);
+    }
+
+    #[test]
+    fn offline_wait_is_shared_by_all_pending_alerts() {
+        let (d, c) = installed("espera", OFFLINE);
+        let mut st = State::default();
+        for i in 0..10 {
+            queue(&mut st, message(&format!("p{i}"), 3));
+        }
+        config::save_state(&d.0, &st).unwrap();
+        let start = Instant::now();
+        assert!(!deliver(&d.0, &c, Duration::from_secs(6)).unwrap());
+        // Un reintento a los 5 s para el primero y ninguno para el resto.
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(config::load_state(&d.0).pendientes.len(), 10);
+    }
+
+    #[test]
+    fn full_queue_keeps_urgent_alerts() {
+        let mut st = State::default();
+        queue(&mut st, message("urgente", 5));
+        for i in 0..MAX_PENDING {
+            queue(&mut st, message(&format!("ok{i}"), 2));
+        }
+        assert_eq!(st.pendientes.len(), MAX_PENDING);
+        assert_eq!(st.pendientes[0].titulo, "urgente");
+        assert_eq!(st.pendientes[1].titulo, "ok1", "se descarta el más antiguo");
+    }
+
+    #[test]
+    fn accepting_offline_still_alerts_later() {
+        let (d, mut c) = installed("aceptar", OFFLINE);
+        run_with(&d.0, &c, Duration::ZERO).unwrap(); // detecta el cambio, sin red
+        let code = accept_with(&d.0, c.clone()).unwrap();
+        let titles: Vec<String> = config::load_state(&d.0)
+            .pendientes
+            .into_iter()
+            .map(|m| m.titulo)
+            .collect();
+        assert_eq!(titles.len(), 2);
+        assert!(titles[0].starts_with("Cambios de hardware en"));
+        assert_eq!(titles[1], "Nuevo registro base en pc");
+        // Vuelve internet: llegan los dos, aunque ya no haya diferencias.
+        let (url, rx) = ntfy_server();
+        c.ntfy = channel(&url);
+        c.codigo_base = code;
+        run_with(&d.0, &c, Duration::ZERO).unwrap();
+        assert_eq!(rx.try_iter().take(2).collect::<Vec<_>>(), titles);
+        assert!(config::load_state(&d.0).pendientes.is_empty());
+    }
+
+    #[test]
+    fn reinstalling_alerts_the_previous_channel() {
+        let (d, old) = installed("reinstalar", OFFLINE);
+        let (new_url, new_rx) = ntfy_server();
+        let mut new = old.clone();
+        new.ntfy = channel(&new_url);
+        let mut before = State::default();
+        queue(&mut before, message("pendiente", 5));
+        let st = reinstall_state(&old, before, &new, &snap());
+        config::save_state(&d.0, &st).unwrap();
+        // Sin respuesta del canal anterior: queda guardado y no va al nuevo.
+        assert!(!deliver(&d.0, &new, Duration::ZERO).unwrap());
+        assert_eq!(new_rx.try_iter().count(), 0);
+        assert_eq!(config::load_state(&d.0).canal_anterior.len(), 2);
+        // El canal anterior vuelve a responder.
+        let (old_url, old_rx) = ntfy_server();
+        let mut st = config::load_state(&d.0);
+        for a in &mut st.canal_anterior {
+            a.ntfy = channel(&old_url);
+        }
+        config::save_state(&d.0, &st).unwrap();
+        assert!(deliver(&d.0, &new, Duration::ZERO).unwrap());
+        assert_eq!(
+            old_rx.try_iter().collect::<Vec<_>>(),
+            ["pendiente", "Vigilancia REINSTALADA en pc"]
+        );
+    }
+
+    #[test]
+    fn dead_previous_channel_is_eventually_dropped() {
+        let (d, c) = installed("muerto", OFFLINE);
+        let mut st = reinstall_state(&c, State::default(), &c, &snap());
+        st.canal_anterior[0].desde -= chrono::TimeDelta::days(OLD_CHANNEL_DAYS + 1);
+        config::save_state(&d.0, &st).unwrap();
+        assert!(deliver(&d.0, &c, Duration::ZERO).unwrap());
     }
 }
